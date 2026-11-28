@@ -14,26 +14,26 @@ const app = read('src/App.tsx');
 const rules = read('firestore.rules');
 const lfRules = rules.slice(rules.indexOf('4b. COSMOS "LOOKING FOR" BOARD'), rules.indexOf('5. ABUSE & SAFETY REPORTS'));
 
-test('Cosmos gets a Looking For / Community switch under the heading, and the community feed is kept as it was', () => {
+test('Cosmos gets an All / Looking For / Community switch under the heading, and the community feed is kept as it was', () => {
   const heading = cosmos.indexOf('>COSMOS</h1>');
   const tabs = cosmos.indexOf('aria-label="Cosmos sections"');
   assert.ok(heading > 0 && tabs > heading, 'the switch sits below the Cosmos heading');
-  assert.match(cosmos, /\['lookingFor', 'Looking For'\], \['community', 'Community'\]/);
-  assert.match(cosmos, /section === 'lookingFor' && !focusMode \? \(\s*<LookingForView/);
+  assert.match(cosmos, /\['all', 'All'\], \['lookingFor', 'Looking For'\], \['community', 'Community'\]/);
+  assert.match(cosmos, /section !== 'community' && !focusMode \? \(\s*<LookingForView/);
   // Every community category, post action and the composer are still there.
   for (const label of ['All', 'Cozy Events', 'Books & Media', 'Community Talk', 'Experiences']) assert.ok(read('src/utils/communityCategories.ts').includes(`label: '${label}'`), label);
   for (const kept of ['subscribeToCommunity', 'replyToCommunityPost', 'createCommunityPost', 'adminDeleteCommunityPost', 'subscribeToReplies']) assert.ok(cosmos.includes(kept), kept);
-  assert.match(cosmos, /useState<'community' \| 'lookingFor'>\('lookingFor'\)/, 'opens on Looking For');
+  assert.match(cosmos, /useState<'all' \| 'lookingFor' \| 'community'>\('all'\)/, 'opens on All');
 });
 
-test('one New post button in the COSMOS header serves both tabs; Looking For has none of its own below the filters', () => {
+test('one New post button in the COSMOS header serves every tab; Looking For has none of its own below the filters', () => {
   // The single header button (top right, same classes on both tabs) opens the composer of the tab you are on.
   assert.equal((cosmos.match(/>\s*<Plus className="w-4 h-4" \/>\s*New post/g) ?? []).length, 1, 'one header button, not two');
-  assert.match(cosmos, /onClick=\{section === 'lookingFor' \? \(\) => setLookingForCompose\(\(n\) => n \+ 1\) : openComposer\}/);
+  assert.match(cosmos, /onClick=\{section === 'all' \? \(\) => setChoosingKind\(true\) : section === 'lookingFor' \? \(\) => startPost\('lookingFor'\) : openComposer\}/);
   assert.match(cosmos, /className="btn btn-primary btn-sm hidden sm:inline-flex"/);
   const headerButton = cosmos.indexOf('<Plus className="w-4 h-4" />');
   assert.ok(headerButton > cosmos.indexOf('>COSMOS</h1>') && headerButton < cosmos.indexOf('aria-label="Cosmos sections"'), 'in the header row, above the tabs');
-  assert.match(cosmos, /<LookingForView composeRequest=\{lookingForCompose\}/);
+  assert.match(cosmos, /<LookingForView mixed=\{mixedFeed\} composeRequest=\{lookingForCompose\}/);
   // Looking For no longer draws its own button beside the filters, but still opens its composer (with the same profile checks) and keeps the phone button.
   assert.doesNotMatch(board, /New post\s*<\/button>/);
   assert.match(board, /composeRequest = 0/);
@@ -104,7 +104,7 @@ test('reporting and blocking are available on every other member\'s post', () =>
   assert.match(service, /targetId: `looking_for:\$\{postId\}`/);
   assert.match(board, /<Flag /);
   assert.match(board, /onBlockMember/);
-  assert.match(board, /applyLookingForFilters\(posts, filters, blockedPartnerIds\)/);
+  assert.match(board, /applyLookingForFilters\(posts, applied, blockedPartnerIds\)/);
   assert.match(app, /handleBlockMember/);
 });
 
@@ -158,7 +158,7 @@ test('the board asks the same questions of everyone: no filter on the viewer\'s 
 
 test('a refusal is retried for an account that looks eligible, never leaves the new member stuck, and has a Try again', () => {
   assert.match(board, /const locallyEligible = adult && userPrefs\.profileComplete === true;/);
-  assert.match(board, /\}, \[available, filters\.category, reloadKey\]\);/, 'asking again re-subscribes');
+  assert.match(board, /\}, \[available, applied\.category, reloadKey\]\);/, 'asking again re-subscribes');
   assert.match(board, /feedRetryDelay\(loadError, locallyEligible, autoTries\.current\)/);
   assert.match(board, /locallyEligible && <button[\s\S]*?>Try again<\/button>/, 'the refusal screen offers Try again to an eligible-looking member');
   assert.match(board, /Couldn’t load posts\. <button[\s\S]*?>Try again<\/button>/, 'a plain failure offers Try again too');
@@ -264,7 +264,7 @@ test('the COSMOS header is just "COSMOS", with no subtitle, and the page is tigh
   const top = cosmos.slice(cosmos.indexOf('COSMOS</h1>'), cosmos.indexOf('aria-label="Cosmos sections"'));
   assert.doesNotMatch(top, /<p[\s>]/, 'no description under the heading');
   assert.match(cosmos, /pt-3 sm:pt-8 pb-\[calc\(var\(--tabbar-h\)\+env\(safe-area-inset-bottom\)\+6rem\)\]/, 'less space above, safe area below');
-  assert.match(cosmos, /grid grid-cols-2 gap-1 rounded-full border border-line bg-surface p-0\.5 mb-3/, 'a full-width, shorter switch');
+  assert.match(cosmos, /grid grid-cols-3 gap-1 rounded-full border border-line bg-surface p-0\.5 mb-3/, 'a full-width, shorter switch');
   assert.match(cosmos, /h-9 rounded-full text-/);
   assert.match(cosmos, /ring-1 ring-berry\/50/, 'the pink active state is kept');
 });

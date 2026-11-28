@@ -9,6 +9,7 @@ import { StardustButton } from './StardustButton.tsx';
 import { useStardust } from '../hooks/useStardust.ts';
 import { ConnectionRequestSheet } from './ConnectionRequestSheet.tsx';
 import { LookingForComposer } from './LookingForComposer.tsx';
+import { FeedTypeBadge } from './FeedTypeBadge.tsx';
 import type { UserPreferences } from '../types.ts';
 import { sanitizeMessageText } from '../utils/matching-logic.ts';
 import { formatRelativeTime } from '../utils/relativeTime.ts';
@@ -52,6 +53,16 @@ interface Props {
   onSwitchToCommunity?: (draft: { title: string; content: string }) => void;
   /** The shared COSMOS header's "New post" button: each increase opens the Looking For composer (same checks as any other opener). */
   composeRequest?: number;
+  /** The All tab: this board's posts are mixed with these Community cards by date, without the board's filters. */
+  mixed?: MixedFeed;
+}
+
+/** The Community half of the All tab, handed in ready to draw. */
+export interface MixedFeed {
+  items: { id: string; timestamp: number; card: React.ReactNode }[];
+  loading: boolean;
+  failed: boolean;
+  onNewPost: () => void;
 }
 
 const fieldClass = 'w-full px-4 rounded-xl bg-ink border border-line text-base sm:text-sm text-fg placeholder:text-subtle focus:outline-none focus:border-berry';
@@ -62,8 +73,10 @@ const Badge: React.FC<{ children: React.ReactNode; tone?: 'nsfw' | 'soft' }> = (
   </span>
 );
 
-export const LookingForView: React.FC<Props> = ({ userPrefs, blockedPartnerIds, onBlockMember, onViewRequests, startDraft, onStartDraftUsed, onSwitchToCommunity, composeRequest = 0 }) => {
+export const LookingForView: React.FC<Props> = ({ userPrefs, blockedPartnerIds, onBlockMember, onViewRequests, startDraft, onStartDraftUsed, onSwitchToCommunity, composeRequest = 0, mixed }) => {
   const [filters, setFilters] = useState<LookingForFilters>(NO_FILTERS);
+  // The All tab has no filter controls, so none apply there. The choices are kept for the Looking For tab.
+  const applied = mixed ? NO_FILTERS : filters;
   const [posts, setPosts] = useState<LookingForPost[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<'denied' | 'failed' | null>(null);
@@ -90,7 +103,7 @@ export const LookingForView: React.FC<Props> = ({ userPrefs, blockedPartnerIds, 
     setLoading(true);
     return whileActive(() =>
       subscribeToLookingFor(
-        filters.category,
+        applied.category,
         (next, me) => {
           setPosts(next);
           setUid(me);
@@ -103,7 +116,7 @@ export const LookingForView: React.FC<Props> = ({ userPrefs, blockedPartnerIds, 
         }
       )
     );
-  }, [available, filters.category, reloadKey]);
+  }, [available, applied.category, reloadKey]);
 
   // A brand-new member can open the board before their profile has been saved to the server, which is refused at first.
   // That must not stick: ask again a few times, and again whenever they finish setting up.
@@ -134,7 +147,7 @@ export const LookingForView: React.FC<Props> = ({ userPrefs, blockedPartnerIds, 
     return () => window.removeEventListener('pointerdown', close);
   }, [menuFor]);
 
-  const visible = useMemo(() => applyLookingForFilters(posts, filters, blockedPartnerIds), [posts, filters, blockedPartnerIds]);
+  const visible = useMemo(() => applyLookingForFilters(posts, applied, blockedPartnerIds), [posts, applied, blockedPartnerIds]);
   const tags = useMemo(() => popularTags(posts), [posts]);
   const stardust = useStardust('lookingFor', useMemo(() => visible.map((p) => p.id), [visible]));
   useEffect(() => {
@@ -179,9 +192,111 @@ export const LookingForView: React.FC<Props> = ({ userPrefs, blockedPartnerIds, 
 
   const setFilter = <K extends keyof LookingForFilters>(key: K, value: LookingForFilters[K]) => setFilters((f) => ({ ...f, [key]: value }));
 
+  const retry = () => { autoTries.current = 0; setReloadKey((n) => n + 1); };
+
+  const skeleton = (
+    <div className="space-y-3" aria-hidden="true">
+      {[0, 1, 2].map((i) => <div key={i} className="card h-48 animate-pulse" />)}
+    </div>
+  );
+
+  const renderCard = (post: LookingForPost) => {
+    const mine = post.authorId === uid;
+    // Every post shows in full. An NSFW post is only labelled with its badge; there is no cover to reveal.
+    return (
+      <article key={post.id} className="scroll-mt-[calc(var(--header-h)+0.5rem)] rounded-3xl border border-line bg-gradient-to-b from-raised/60 to-surface p-4 sm:p-5">
+        {mixed && <FeedTypeBadge kind="lookingFor" />}
+        <header className="flex items-center gap-2.5">
+          <MemberAvatar memberId={post.authorId} avatar={post.authorAvatar} seed={post.authorId || post.author} name={post.author} className="w-10 h-10" />
+          <div className="min-w-0 flex-1">
+            <p className="text-[length:calc(14px_*_var(--fs,1))] font-semibold text-fg truncate">
+              <MemberName memberId={post.authorId} name={post.author} className="inline-block max-w-[75%] truncate align-bottom" /> {post.authorPronouns && <span className="font-normal text-subtle">{post.authorPronouns}</span>}
+            </p>
+            <p className="mt-0.5 flex items-center gap-1.5 text-[length:calc(12px_*_var(--fs,1))] text-subtle min-w-0">
+              {post.requestsPaused && <span className="shrink-0 text-subtle">Paused</span>}
+              <span className="truncate">
+                {post.region && <><MapPin className="inline w-3 h-3 -mt-0.5" aria-hidden="true" /> {post.region} · </>}
+                {formatRelativeTime(post.timestamp)}
+              </span>
+            </p>
+          </div>
+          {post.isNsfw && <Badge tone="nsfw">NSFW</Badge>}
+          <div className="relative" onPointerDown={(e) => e.stopPropagation()}>
+            <button type="button" onClick={() => setMenuFor(menuFor === post.id ? null : post.id)} aria-label={`More for ${post.author}'s post`} aria-expanded={menuFor === post.id} aria-haspopup="menu" className="icon-btn w-9 h-9 -mr-2 text-subtle">
+              <span aria-hidden="true" className="text-lg leading-none">⋯</span>
+            </button>
+            {menuFor === post.id && (
+              <div role="menu" className="absolute right-0 top-10 z-20 min-w-40 overflow-hidden rounded-xl border border-line bg-raised py-1 shadow-lg shadow-black/40">
+                {mine ? (
+                  <>
+                    <button role="menuitem" type="button" onClick={() => { setMenuFor(null); openComposer(post); }} className="flex min-h-11 w-full items-center gap-2 px-4 text-left text-sm text-fg hover:bg-surface/70"><Pencil className="w-4 h-4" /> Edit</button>
+                    <button role="menuitem" type="button" onClick={async () => { setMenuFor(null); const ok = await setRequestsPaused(post.id, !post.requestsPaused); setToast(ok ? { text: post.requestsPaused ? 'Requests are open again.' : 'New requests are paused. Existing ones stay in Signals.', ok: true } : { text: 'Couldn’t change that. Please try again.', ok: false }); }} className="flex min-h-11 w-full items-center gap-2 px-4 text-left text-sm text-fg hover:bg-surface/70"><Pause className="w-4 h-4" /> {post.requestsPaused ? 'Resume requests' : 'Pause requests'}</button>
+                    <button role="menuitem" type="button" onClick={() => { setMenuFor(null); setDeletePost(post); }} className="flex min-h-11 w-full items-center gap-2 px-4 text-left text-sm text-danger hover:bg-surface/70"><Trash2 className="w-4 h-4" /> Delete</button>
+                  </>
+                ) : (
+                  <>
+                    <button role="menuitem" type="button" onClick={() => { setMenuFor(null); setReportPost(post); }} className="flex min-h-11 w-full items-center gap-2 px-4 text-left text-sm text-fg hover:bg-surface/70"><Flag className="w-4 h-4" /> Report</button>
+                    {onBlockMember && <button role="menuitem" type="button" onClick={() => { setMenuFor(null); setBlockPost(post); }} className="flex min-h-11 w-full items-center gap-2 px-4 text-left text-sm text-danger hover:bg-surface/70"><UserX className="w-4 h-4" /> Block</button>}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        </header>
+
+        <LookingForBody
+          post={post}
+          mine={mine}
+          canCoverAgain={false}
+          onCoverAgain={() => {}}
+          onRequest={() => setRequestPost(post)}
+          stardust={(
+            <StardustButton
+              variant="compact"
+              count={stardust.countFor(post.id, post.stardustCount ?? 0)}
+              given={Boolean(stardust.given[post.id])}
+              pending={Boolean(stardust.pending[post.id])}
+              own={mine}
+              onToggle={() => void stardust.toggle(post.id, post.stardustCount ?? 0)}
+            />
+          )}
+        />
+      </article>
+    );
+  };
+
+  /** The All tab: both kinds, newest first. If one kind cannot be read, the other still shows, with a short note. */
+  const renderMixed = (feed: MixedFeed) => {
+    if (!available) return <p className="card p-5 text-sm text-muted">Cosmos isn’t available right now. Please try again later.</p>;
+    // Waiting for both avoids cards jumping around as the second list arrives.
+    if (loading || feed.loading) return skeleton;
+    const entries = [
+      ...feed.items,
+      ...(loadError ? [] : visible.map((post) => ({ id: `lookingFor:${post.id}`, timestamp: post.timestamp, card: renderCard(post) }))),
+    ].sort((a, b) => b.timestamp - a.timestamp);
+    return (
+      <div className="space-y-3">
+        {loadError === 'denied' ? (
+          <p className="card p-4 text-[length:calc(13px_*_var(--fs,1))] text-muted">Looking For posts are for adult members. Add your birthday and save your profile to see them here.{locallyEligible && <> <button type="button" onClick={retry} className="font-semibold text-berry underline underline-offset-4">Try again</button></>}</p>
+        ) : loadError ? (
+          <p className="card p-4 text-[length:calc(13px_*_var(--fs,1))] text-muted">Couldn’t load Looking For posts. <button type="button" onClick={retry} className="font-semibold text-berry underline underline-offset-4">Try again</button></p>
+        ) : null}
+        {feed.failed && <p className="card p-4 text-[length:calc(13px_*_var(--fs,1))] text-muted">Couldn’t load Community posts. Please try again soon.</p>}
+        {entries.map((entry) => <React.Fragment key={entry.id}>{entry.card}</React.Fragment>)}
+        {entries.length === 0 && !loadError && !feed.failed && (
+          <div className="text-center py-16 px-6">
+            <p className="text-[length:calc(15px_*_var(--fs,1))] font-medium text-fg">Nothing here yet</p>
+            <p className="text-[length:calc(13px_*_var(--fs,1))] text-muted mt-1 mb-5">Be the first to post.</p>
+            <button onClick={feed.onNewPost} className="btn btn-secondary btn-sm">Write a post</button>
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div>
-      <div className="flex items-center gap-2 mb-3">
+      {!mixed && <div className="flex items-center gap-2 mb-3">
         <ChipScroller
           items={LOOKING_FOR_CATEGORIES}
           active={filters.category}
@@ -194,23 +309,21 @@ export const LookingForView: React.FC<Props> = ({ userPrefs, blockedPartnerIds, 
           <SlidersHorizontal className="w-4 h-4" />
           {filterCount > 0 && <span className="text-berry font-semibold">{filterCount}</span>}
         </button>
-      </div>
+      </div>}
 
-      {!available ? (
+      {mixed ? renderMixed(mixed) : !available ? (
         <p className="card p-5 text-sm text-muted">Looking For isn’t available right now. Please try again later.</p>
       ) : loading ? (
-        <div className="space-y-3" aria-hidden="true">
-          {[0, 1, 2].map((i) => <div key={i} className="card h-48 animate-pulse" />)}
-        </div>
+        skeleton
       ) : loadError === 'denied' ? (
         <div className="card p-5 text-center">
           <ShieldAlert className="w-6 h-6 text-lavender mx-auto mb-2" aria-hidden="true" />
           <p className="text-[length:calc(15px_*_var(--fs,1))] font-medium text-fg">Looking For is for adult members</p>
           <p className="text-[length:calc(13px_*_var(--fs,1))] text-muted mt-1">Add your birthday and save your profile to see and post connection requests.</p>
-          {locallyEligible && <button type="button" onClick={() => { autoTries.current = 0; setReloadKey((n) => n + 1); }} className="btn btn-secondary btn-sm mt-4">Try again</button>}
+          {locallyEligible && <button type="button" onClick={retry} className="btn btn-secondary btn-sm mt-4">Try again</button>}
         </div>
       ) : loadError ? (
-        <p className="text-center text-sm text-muted py-12">Couldn’t load posts. <button type="button" onClick={() => { autoTries.current = 0; setReloadKey((n) => n + 1); }} className="font-semibold text-berry underline underline-offset-4">Try again</button></p>
+        <p className="text-center text-sm text-muted py-12">Couldn’t load posts. <button type="button" onClick={retry} className="font-semibold text-berry underline underline-offset-4">Try again</button></p>
       ) : visible.length === 0 ? (
         <div className="text-center py-16 px-6">
           <p className="text-[length:calc(15px_*_var(--fs,1))] font-medium text-fg">{filterCount > 0 ? 'No one matches those filters' : 'No posts here yet'}</p>
@@ -220,74 +333,12 @@ export const LookingForView: React.FC<Props> = ({ userPrefs, blockedPartnerIds, 
             : <button onClick={() => openComposer(null)} className="btn btn-secondary btn-sm">Write a post</button>}
         </div>
       ) : (
-        <div className="space-y-3">
-          {visible.map((post) => {
-            const mine = post.authorId === uid;
-            // Every post shows in full. An NSFW post is only labelled with its badge; there is no cover to reveal.
-            return (
-              <article key={post.id} className="scroll-mt-[calc(var(--header-h)+0.5rem)] rounded-3xl border border-line bg-gradient-to-b from-raised/60 to-surface p-4 sm:p-5">
-                <header className="flex items-center gap-2.5">
-                  <MemberAvatar memberId={post.authorId} avatar={post.authorAvatar} seed={post.authorId || post.author} name={post.author} className="w-10 h-10" />
-                  <div className="min-w-0 flex-1">
-                    <p className="text-[length:calc(14px_*_var(--fs,1))] font-semibold text-fg truncate">
-                      <MemberName memberId={post.authorId} name={post.author} className="inline-block max-w-[75%] truncate align-bottom" /> {post.authorPronouns && <span className="font-normal text-subtle">{post.authorPronouns}</span>}
-                    </p>
-                    <p className="mt-0.5 flex items-center gap-1.5 text-[length:calc(12px_*_var(--fs,1))] text-subtle min-w-0">
-                      {post.requestsPaused && <span className="shrink-0 text-subtle">Paused</span>}
-                      <span className="truncate">
-                        {post.region && <><MapPin className="inline w-3 h-3 -mt-0.5" aria-hidden="true" /> {post.region} · </>}
-                        {formatRelativeTime(post.timestamp)}
-                      </span>
-                    </p>
-                  </div>
-                  {post.isNsfw && <Badge tone="nsfw">NSFW</Badge>}
-                  <div className="relative" onPointerDown={(e) => e.stopPropagation()}>
-                    <button type="button" onClick={() => setMenuFor(menuFor === post.id ? null : post.id)} aria-label={`More for ${post.author}'s post`} aria-expanded={menuFor === post.id} aria-haspopup="menu" className="icon-btn w-9 h-9 -mr-2 text-subtle">
-                      <span aria-hidden="true" className="text-lg leading-none">⋯</span>
-                    </button>
-                    {menuFor === post.id && (
-                      <div role="menu" className="absolute right-0 top-10 z-20 min-w-40 overflow-hidden rounded-xl border border-line bg-raised py-1 shadow-lg shadow-black/40">
-                        {mine ? (
-                          <>
-                            <button role="menuitem" type="button" onClick={() => { setMenuFor(null); openComposer(post); }} className="flex min-h-11 w-full items-center gap-2 px-4 text-left text-sm text-fg hover:bg-surface/70"><Pencil className="w-4 h-4" /> Edit</button>
-                            <button role="menuitem" type="button" onClick={async () => { setMenuFor(null); const ok = await setRequestsPaused(post.id, !post.requestsPaused); setToast(ok ? { text: post.requestsPaused ? 'Requests are open again.' : 'New requests are paused. Existing ones stay in Signals.', ok: true } : { text: 'Couldn’t change that. Please try again.', ok: false }); }} className="flex min-h-11 w-full items-center gap-2 px-4 text-left text-sm text-fg hover:bg-surface/70"><Pause className="w-4 h-4" /> {post.requestsPaused ? 'Resume requests' : 'Pause requests'}</button>
-                            <button role="menuitem" type="button" onClick={() => { setMenuFor(null); setDeletePost(post); }} className="flex min-h-11 w-full items-center gap-2 px-4 text-left text-sm text-danger hover:bg-surface/70"><Trash2 className="w-4 h-4" /> Delete</button>
-                          </>
-                        ) : (
-                          <>
-                            <button role="menuitem" type="button" onClick={() => { setMenuFor(null); setReportPost(post); }} className="flex min-h-11 w-full items-center gap-2 px-4 text-left text-sm text-fg hover:bg-surface/70"><Flag className="w-4 h-4" /> Report</button>
-                            {onBlockMember && <button role="menuitem" type="button" onClick={() => { setMenuFor(null); setBlockPost(post); }} className="flex min-h-11 w-full items-center gap-2 px-4 text-left text-sm text-danger hover:bg-surface/70"><UserX className="w-4 h-4" /> Block</button>}
-                          </>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </header>
-
-                <LookingForBody
-                  post={post}
-                  mine={mine}
-                  canCoverAgain={false}
-                  onCoverAgain={() => {}}
-                  onRequest={() => setRequestPost(post)}
-                  stardust={(
-                    <StardustButton
-                      variant="compact"
-                      count={stardust.countFor(post.id, post.stardustCount ?? 0)}
-                      given={Boolean(stardust.given[post.id])}
-                      pending={Boolean(stardust.pending[post.id])}
-                      own={mine}
-                      onToggle={() => void stardust.toggle(post.id, post.stardustCount ?? 0)}
-                    />
-                  )}
-                />
-              </article>
-            );
-          })}
-        </div>
+        <div className="space-y-3">{visible.map(renderCard)}</div>
       )}
 
-      <FloatingAddButton onClick={() => openComposer(null)} label="New Looking For post" />
+      {mixed
+        ? <FloatingAddButton onClick={mixed.onNewPost} label="New post" />
+        : <FloatingAddButton onClick={() => openComposer(null)} label="New Looking For post" />}
 
       {filtersOpen && (
         <Sheet

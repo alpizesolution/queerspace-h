@@ -232,7 +232,7 @@ test('the original post is opened live from community_posts by id, never copied,
   assert.match(sub, /onState\(postLoadFromError\(err\)\)/);
   assert.match(feedView, /subscribeToCommunityPost\(focusPostId, setFocus\)/);
   assert.match(feedView, /const listed = focusMode \? \(focusedPost \? \[focusedPost\] : \[\]\) : filteredPosts;/, 'the same list and card, with one post in it');
-  assert.match(feedView, /\{listed\.map\(\(post\) => \{/);
+  assert.match(feedView, /\{listed\.map\(\(post\) => renderPost\(post\)\)\}/);
   assert.match(feedView, /handleStardust\(post\)/, 'Stardust goes to the original post');
   assert.match(feedView, /const isRepliesExpanded = expandedReplies\[post\.id\] \?\? focusMode;/, 'replies are open on a single post');
   assert.match(feedView, /postVisibleTo\(focus\.post, blockedPartnerIds\)/, 'a blocked author\'s post is not shown');

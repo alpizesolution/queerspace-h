@@ -27,7 +27,8 @@ import { setCommunityRequestsPaused } from '../services/connectionRequestsServic
 import { communitySubject, type RequestSubject } from '../utils/connectionRequests.ts';
 import { ExpandableText } from './ExpandableText.tsx';
 import { PostTypeChooser } from './PostTypeChooser.tsx';
-import { communityToLookingFor, LOOKING_FOR_SUGGESTION, suggestsLookingFor } from '../utils/postIntent.ts';
+import { FeedTypeBadge } from './FeedTypeBadge.tsx';
+import { communityToLookingFor, LOOKING_FOR_SUGGESTION, POST_KINDS, suggestsLookingFor, type PostKind } from '../utils/postIntent.ts';
 import { COMPOSER_CATEGORIES, CATEGORY_EMOJI, CATEGORY_LABELS, FILTER_CATEGORIES, matchesCategory } from '../utils/communityCategories.ts';
 import { ChipScroller } from './ChipScroller.tsx';
 import { CosmosGuidelines } from './CosmosGuidelines.tsx';
@@ -157,7 +158,9 @@ export const CommunityFeedView: React.FC<CommunityFeedViewProps> = ({
   focusPostId = null,
   onCloseFocus,
 }) => {
-  const [section, setSection] = useState<'community' | 'lookingFor'>('lookingFor');
+  const [section, setSection] = useState<'all' | 'lookingFor' | 'community'>('all');
+  // In the All tab, "New post" first asks which kind.
+  const [choosingKind, setChoosingKind] = useState(false);
   const [showGuidelines, setShowGuidelines] = useState(false);
   const [posts, setPosts] = useState<CommunityPost[]>([]);
   const [loading, setLoading] = useState(true);
@@ -174,7 +177,7 @@ export const CommunityFeedView: React.FC<CommunityFeedViewProps> = ({
   const [posting, setPosting] = useState(false);
   const [postError, setPostError] = useState<string | null>(null);
   // Words carried over when a member switches from this composer to Looking For, and a dismissed suggestion.
-  // The header's New post button opens whichever composer belongs to the tab you are on; Looking For owns its own composer.
+  // The header's New post button opens whichever composer belongs to the tab you are on (All asks first); Looking For owns its own composer.
   const [lookingForCompose, setLookingForCompose] = useState(0);
   const [lookingForStart, setLookingForStart] = useState<{ title: string; intro: string } | null>(null);
   const [hintDismissed, setHintDismissed] = useState(false);
@@ -328,10 +331,16 @@ export const CommunityFeedView: React.FC<CommunityFeedViewProps> = ({
       : posts.filter((p) => matchesCategory(p.category, activeCategory));
 
   const openComposer = () => { setHintDismissed(false); setShowCreateModal(true); };
+  // All can open either composer, so switching kinds there stays on All.
   const switchToLookingFor = () => {
     setLookingForStart(communityToLookingFor(newTitle, newContent));
     setShowCreateModal(false);
-    setSection('lookingFor');
+    setSection((current) => (current === 'all' ? current : 'lookingFor'));
+  };
+  const startPost = (kind: PostKind) => {
+    setChoosingKind(false);
+    if (kind === 'community') openComposer();
+    else setLookingForCompose((n) => n + 1);
   };
   const showLookingForHint = !hintDismissed && suggestsLookingFor(newTitle, newContent);
 
@@ -339,11 +348,131 @@ export const CommunityFeedView: React.FC<CommunityFeedViewProps> = ({
   const hasError = focusMode ? focus?.status === 'failed' : feedError;
   const listed = focusMode ? (focusedPost ? [focusedPost] : []) : filteredPosts;
 
+  const renderPost = (post: CommunityPost, labelled = false) => {
+    const isRepliesExpanded = expandedReplies[post.id] ?? focusMode;
+    const replyCount = post.replyCount ?? 0;
+    const mine = Boolean(uid) && post.authorId === uid;
+    const subject = mine ? null : communitySubject(post);
+    return (
+      <article key={post.id} className="scroll-mt-[calc(var(--header-h)+0.5rem)] rounded-3xl border border-line bg-gradient-to-b from-raised/60 to-surface p-4 sm:p-5">
+        {labelled && <FeedTypeBadge kind="community" />}
+        <header className="flex items-center gap-2.5 mb-3">
+          <MemberAvatar memberId={post.authorId} avatar={post.authorAvatar} seed={post.authorId || post.author} name={post.author} className="w-9 h-9" />
+          <div className="min-w-0 flex-1">
+            <p className="text-[length:calc(13px_*_var(--fs,1))] font-semibold text-fg truncate">
+              <MemberName memberId={post.authorId} name={post.author} className="inline-block max-w-[75%] truncate align-bottom" /> <span className="font-normal text-subtle">{post.authorPronouns}</span>
+            </p>
+            <p className="mt-0.5 flex items-center gap-1.5 text-[length:calc(12px_*_var(--fs,1))] text-subtle">
+              <span className="inline-flex items-center h-5 px-2 rounded-full bg-plum/30 text-lavender text-[length:calc(11px_*_var(--fs,1))] font-semibold">
+                {CATEGORY_EMOJI[post.category] ?? '🌸'} {CATEGORY_LABELS[post.category] ?? post.category}
+              </span>
+              <span>· {formatRelativeTime(post.timestamp)}</span>
+            </p>
+          </div>
+          {(isAdmin || (uid && post.authorId === uid)) && (
+            <button
+              onClick={() => setPendingDelete({ kind: 'post', postId: post.id, admin: isAdmin })}
+              className="icon-btn w-9 h-9 -mr-2"
+              aria-label={isAdmin && post.authorId !== uid ? 'Delete post (moderator)' : 'Delete your post'}
+              title={isAdmin && post.authorId !== uid ? 'Delete post (moderator)' : 'Delete your post'}
+            >
+              <Trash2 className="w-4 h-4" />
+            </button>
+          )}
+        </header>
+
+        <h2 className="text-[length:calc(15px_*_var(--fs,1))] sm:text-[length:calc(17px_*_var(--fs,1))] font-semibold text-fg leading-snug">{post.title}</h2>
+        <ExpandableText
+          key={post.id}
+          text={post.content}
+          className="mt-1 text-[length:calc(14px_*_var(--fs,1))] sm:text-[length:calc(15px_*_var(--fs,1))] text-muted leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]"
+        />
+
+        {post.tags.length > 0 && (
+          <div className="flex flex-wrap gap-1.5 mt-3">
+            {post.tags.map((tag) => (
+              <span key={tag} className="h-6 px-2.5 inline-flex items-center rounded-full bg-lavender/10 text-lavender text-[length:calc(12px_*_var(--fs,1))]">
+                #{tag}
+              </span>
+            ))}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-1 mt-3 -ml-2 text-[length:calc(13px_*_var(--fs,1))] text-muted">
+          <StardustButton
+            variant="compact"
+            count={stardust.countFor(post.id, post.stardustCount)}
+            given={Boolean(stardust.given[post.id])}
+            pending={Boolean(stardust.pending[post.id])}
+            own={Boolean(uid) && post.authorId === uid}
+            onToggle={() => void handleStardust(post)}
+          />
+          <button
+            onClick={() => setExpandedReplies({ ...expandedReplies, [post.id]: !isRepliesExpanded })}
+            aria-expanded={!!isRepliesExpanded}
+            aria-label={`${replyCount} replies`}
+            className={`inline-flex items-center gap-1.5 h-9 px-2.5 rounded-full hover:bg-raised hover:text-fg transition-colors cursor-pointer ${
+              isRepliesExpanded ? 'text-fg' : ''
+            }`}
+          >
+            <MessageCircle className="w-[18px] h-[18px]" />
+            {replyCount}
+          </button>
+          {/* Connection requests, as on the Looking For board: the author pauses or resumes them, everyone else can ask. */}
+          <span className="ml-auto inline-flex items-center">
+          {mine ? (
+            <button
+              type="button"
+              onClick={() => void toggleRequestsPaused(post)}
+              disabled={pausingId === post.id}
+              aria-pressed={post.requestsPaused === true}
+              title={post.requestsPaused ? 'Let members send you connection signals from this post again' : 'Stop new connection signals from this post'}
+              className="inline-flex items-center gap-1.5 h-9 px-2.5 rounded-full hover:bg-raised hover:text-fg transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <SatelliteDish className="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
+              {post.requestsPaused ? 'Resume requests' : 'Pause requests'}
+            </button>
+          ) : subject && (post.requestsPaused
+            ? <button type="button" disabled className="btn btn-secondary btn-sm" title="This member is not taking new requests right now">Requests paused</button>
+            : (
+              <button type="button" onClick={() => setRequestSubject(subject)} aria-label="Send connection signal" title="Send a connection signal to this member" className="btn btn-primary btn-sm !gap-1.5 !px-3">
+                <SatelliteDish className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span className="sm:hidden" aria-hidden="true">Signal</span>
+                <span className="hidden sm:inline" aria-hidden="true">Send Signal</span>
+              </button>
+            ))}
+          </span>
+        </div>
+
+        {isRepliesExpanded && (
+          <Replies
+            post={post}
+            userPrefs={userPrefs}
+            isAdmin={isAdmin}
+            onDeleteReply={(replyId) => setPendingDelete({ kind: 'reply', postId: post.id, replyId })}
+          />
+        )}
+      </article>
+    );
+  };
+
+  // The All tab mixes these with the Looking For board, which leaves blocked members out; so do these.
+  const mixedFeed = section === 'all' && !focusMode
+    ? {
+        items: posts
+          .filter((post) => postVisibleTo(post, blockedPartnerIds))
+          .map((post) => ({ id: `community:${post.id}`, timestamp: post.timestamp, card: renderPost(post, true) })),
+        loading: available && loading,
+        failed: feedError,
+        onNewPost: () => setChoosingKind(true),
+      }
+    : undefined;
+
   return (
     <div className="w-full max-w-2xl mx-auto px-4 sm:px-6 pt-3 sm:pt-8 pb-[calc(var(--tabbar-h)+env(safe-area-inset-bottom)+6rem)] desk:pb-16">
       <div className="flex items-center justify-between gap-3 mb-2.5 sm:mb-4">
         <div className="-ml-3 -my-2 flex min-w-0 items-center">
-          {/* The guidelines, one tap from both Community and Looking For. A 44px target that takes no more height than the title. */}
+          {/* The guidelines, one tap from every tab. A 44px target that takes no more height than the title. */}
           <button
             type="button"
             onClick={() => setShowGuidelines(true)}
@@ -356,7 +485,7 @@ export const CommunityFeedView: React.FC<CommunityFeedViewProps> = ({
           <h1 className="text-[length:calc(23px_*_var(--fs,1))] sm:text-[length:calc(28px_*_var(--fs,1))] leading-tight font-semibold tracking-tight text-fg">COSMOS</h1>
         </div>
         <button
-          onClick={section === 'lookingFor' ? () => setLookingForCompose((n) => n + 1) : openComposer}
+          onClick={section === 'all' ? () => setChoosingKind(true) : section === 'lookingFor' ? () => startPost('lookingFor') : openComposer}
           className="btn btn-primary btn-sm hidden sm:inline-flex"
         >
           <Plus className="w-4 h-4" />
@@ -370,8 +499,8 @@ export const CommunityFeedView: React.FC<CommunityFeedViewProps> = ({
         </button>
       )}
 
-      {!focusMode && <div role="tablist" aria-label="Cosmos sections" className="grid grid-cols-2 gap-1 rounded-full border border-line bg-surface p-0.5 mb-3">
-        {([['lookingFor', 'Looking For'], ['community', 'Community']] as const).map(([id, label]) => (
+      {!focusMode && <div role="tablist" aria-label="Cosmos sections" className="grid grid-cols-3 gap-1 rounded-full border border-line bg-surface p-0.5 mb-3">
+        {([['all', 'All'], ['lookingFor', 'Looking For'], ['community', 'Community']] as const).map(([id, label]) => (
           <button
             key={id}
             role="tab"
@@ -385,14 +514,16 @@ export const CommunityFeedView: React.FC<CommunityFeedViewProps> = ({
       </div>}
       {!focusMode && (
         <p className="-mt-1.5 mb-3 px-1 text-center text-[length:calc(12px_*_var(--fs,1))] leading-snug text-subtle">
-          {section === 'lookingFor'
-            ? 'Find friends, dates, activity partners, or someone to connect with.'
-            : 'Share, discuss, recommend, and tell the community about events.'}
+          {section === 'all'
+            ? 'The latest from Looking For and Community, newest first.'
+            : section === 'lookingFor'
+              ? 'Find friends, dates, activity partners, or someone to connect with.'
+              : 'Share, discuss, recommend, and tell the community about events.'}
         </p>
       )}
 
-      {section === 'lookingFor' && !focusMode ? (
-        <LookingForView composeRequest={lookingForCompose} startDraft={lookingForStart} onStartDraftUsed={() => setLookingForStart(null)} onSwitchToCommunity={(d) => { setNewTitle(d.title); setNewContent(d.content); setHintDismissed(true); setSection('community'); setShowCreateModal(true); }} userPrefs={userPrefs} blockedPartnerIds={blockedPartnerIds} nsfwPreference={nsfwPreference} onOpenSettings={onOpenSettings} onBlockMember={onBlockMember} onViewRequests={onViewRequests} />
+      {section !== 'community' && !focusMode ? (
+        <LookingForView mixed={mixedFeed} composeRequest={lookingForCompose} startDraft={lookingForStart} onStartDraftUsed={() => setLookingForStart(null)} onSwitchToCommunity={(d) => { setNewTitle(d.title); setNewContent(d.content); setHintDismissed(true); setSection((current) => (current === 'all' ? current : 'community')); setShowCreateModal(true); }} userPrefs={userPrefs} blockedPartnerIds={blockedPartnerIds} nsfwPreference={nsfwPreference} onOpenSettings={onOpenSettings} onBlockMember={onBlockMember} onViewRequests={onViewRequests} />
       ) : (
       <>
       {!focusMode && <ChipScroller items={FILTER_CATEGORIES} active={activeCategory} onSelect={setActiveCategory} label="Categories" bleed className="mb-3" />}
@@ -422,114 +553,7 @@ export const CommunityFeedView: React.FC<CommunityFeedViewProps> = ({
           </button>
         </div>
       ) : (
-        <div className="space-y-3">
-          {listed.map((post) => {
-            const isRepliesExpanded = expandedReplies[post.id] ?? focusMode;
-            const replyCount = post.replyCount ?? 0;
-            const mine = Boolean(uid) && post.authorId === uid;
-            const subject = mine ? null : communitySubject(post);
-            return (
-              <article key={post.id} className="scroll-mt-[calc(var(--header-h)+0.5rem)] rounded-3xl border border-line bg-gradient-to-b from-raised/60 to-surface p-4 sm:p-5">
-                <header className="flex items-center gap-2.5 mb-3">
-                  <MemberAvatar memberId={post.authorId} avatar={post.authorAvatar} seed={post.authorId || post.author} name={post.author} className="w-9 h-9" />
-                  <div className="min-w-0 flex-1">
-                    <p className="text-[length:calc(13px_*_var(--fs,1))] font-semibold text-fg truncate">
-                      <MemberName memberId={post.authorId} name={post.author} className="inline-block max-w-[75%] truncate align-bottom" /> <span className="font-normal text-subtle">{post.authorPronouns}</span>
-                    </p>
-                    <p className="mt-0.5 flex items-center gap-1.5 text-[length:calc(12px_*_var(--fs,1))] text-subtle">
-                      <span className="inline-flex items-center h-5 px-2 rounded-full bg-plum/30 text-lavender text-[length:calc(11px_*_var(--fs,1))] font-semibold">
-                        {CATEGORY_EMOJI[post.category] ?? '🌸'} {CATEGORY_LABELS[post.category] ?? post.category}
-                      </span>
-                      <span>· {formatRelativeTime(post.timestamp)}</span>
-                    </p>
-                  </div>
-                  {(isAdmin || (uid && post.authorId === uid)) && (
-                    <button
-                      onClick={() => setPendingDelete({ kind: 'post', postId: post.id, admin: isAdmin })}
-                      className="icon-btn w-9 h-9 -mr-2"
-                      aria-label={isAdmin && post.authorId !== uid ? 'Delete post (moderator)' : 'Delete your post'}
-                      title={isAdmin && post.authorId !== uid ? 'Delete post (moderator)' : 'Delete your post'}
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  )}
-                </header>
-
-                <h2 className="text-[length:calc(15px_*_var(--fs,1))] sm:text-[length:calc(17px_*_var(--fs,1))] font-semibold text-fg leading-snug">{post.title}</h2>
-                <ExpandableText
-                  key={post.id}
-                  text={post.content}
-                  className="mt-1 text-[length:calc(14px_*_var(--fs,1))] sm:text-[length:calc(15px_*_var(--fs,1))] text-muted leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]"
-                />
-
-                {post.tags.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5 mt-3">
-                    {post.tags.map((tag) => (
-                      <span key={tag} className="h-6 px-2.5 inline-flex items-center rounded-full bg-lavender/10 text-lavender text-[length:calc(12px_*_var(--fs,1))]">
-                        #{tag}
-                      </span>
-                    ))}
-                  </div>
-                )}
-
-                <div className="flex flex-wrap items-center gap-1 mt-3 -ml-2 text-[length:calc(13px_*_var(--fs,1))] text-muted">
-                  <StardustButton
-                    variant="compact"
-                    count={stardust.countFor(post.id, post.stardustCount)}
-                    given={Boolean(stardust.given[post.id])}
-                    pending={Boolean(stardust.pending[post.id])}
-                    own={Boolean(uid) && post.authorId === uid}
-                    onToggle={() => void handleStardust(post)}
-                  />
-                  <button
-                    onClick={() => setExpandedReplies({ ...expandedReplies, [post.id]: !isRepliesExpanded })}
-                    aria-expanded={!!isRepliesExpanded}
-                    aria-label={`${replyCount} replies`}
-                    className={`inline-flex items-center gap-1.5 h-9 px-2.5 rounded-full hover:bg-raised hover:text-fg transition-colors cursor-pointer ${
-                      isRepliesExpanded ? 'text-fg' : ''
-                    }`}
-                  >
-                    <MessageCircle className="w-[18px] h-[18px]" />
-                    {replyCount}
-                  </button>
-                  {/* Connection requests, as on the Looking For board: the author pauses or resumes them, everyone else can ask. */}
-                  <span className="ml-auto inline-flex items-center">
-                  {mine ? (
-                    <button
-                      type="button"
-                      onClick={() => void toggleRequestsPaused(post)}
-                      disabled={pausingId === post.id}
-                      aria-pressed={post.requestsPaused === true}
-                      title={post.requestsPaused ? 'Let members send you connection signals from this post again' : 'Stop new connection signals from this post'}
-                      className="inline-flex items-center gap-1.5 h-9 px-2.5 rounded-full hover:bg-raised hover:text-fg transition-colors cursor-pointer disabled:opacity-50"
-                    >
-                      <SatelliteDish className="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
-                      {post.requestsPaused ? 'Resume requests' : 'Pause requests'}
-                    </button>
-                  ) : subject && (post.requestsPaused
-                    ? <button type="button" disabled className="btn btn-secondary btn-sm" title="This member is not taking new requests right now">Requests paused</button>
-                    : (
-                      <button type="button" onClick={() => setRequestSubject(subject)} aria-label="Send connection signal" title="Send a connection signal to this member" className="btn btn-primary btn-sm !gap-1.5 !px-3">
-                        <SatelliteDish className="w-4 h-4 shrink-0" aria-hidden="true" />
-                        <span className="sm:hidden" aria-hidden="true">Signal</span>
-                        <span className="hidden sm:inline" aria-hidden="true">Send Signal</span>
-                      </button>
-                    ))}
-                  </span>
-                </div>
-
-                {isRepliesExpanded && (
-                  <Replies
-                    post={post}
-                    userPrefs={userPrefs}
-                    isAdmin={isAdmin}
-                    onDeleteReply={(replyId) => setPendingDelete({ kind: 'reply', postId: post.id, replyId })}
-                  />
-                )}
-              </article>
-            );
-          })}
-        </div>
+        <div className="space-y-3">{listed.map((post) => renderPost(post))}</div>
       )}
 
       {/* Mobile compose button, kept clear of the tab bar */}
@@ -538,6 +562,24 @@ export const CommunityFeedView: React.FC<CommunityFeedViewProps> = ({
       )}
 
       {showGuidelines && <CosmosGuidelines onClose={() => setShowGuidelines(false)} />}
+
+      {choosingKind && (
+        <Sheet title="New post" size="sm" onClose={() => setChoosingKind(false)}>
+          <div className="grid gap-2">
+            {POST_KINDS.map((kind) => (
+              <button
+                key={kind.id}
+                type="button"
+                onClick={() => startPost(kind.id)}
+                className="rounded-2xl border border-line bg-surface p-3 text-left transition-colors cursor-pointer hover:border-berry/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-berry/60"
+              >
+                <span className="block text-[length:calc(14px_*_var(--fs,1))] font-semibold text-fg">{kind.label}</span>
+                <span className="mt-0.5 block text-[length:calc(12px_*_var(--fs,1))] leading-snug text-subtle">{kind.description}</span>
+              </button>
+            ))}
+          </div>
+        </Sheet>
+      )}
 
       {showCreateModal && (
         <Sheet
