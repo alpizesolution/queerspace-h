@@ -31,7 +31,7 @@ mock.module('firebase/auth', {
 });
 mock.module('firebase/firestore', { namedExports: { getFirestore: () => ({}), connectFirestoreEmulator: () => {} } });
 mock.module('firebase/app-check', { namedExports: { initializeAppCheck: () => {}, ReCaptchaEnterpriseProvider: class {} } });
-mock.module('firebase/analytics', { namedExports: { getAnalytics: () => ({}), isSupported: async () => false, logEvent: () => {} } });
+mock.module('firebase/analytics', { namedExports: { initializeAnalytics: () => ({}), isSupported: async () => false, logEvent: () => {} } });
 
 process.env.VITE_FIREBASE_API_KEY = 'test-key';
 process.env.VITE_FIREBASE_PROJECT_ID = 'test-project';

@@ -2,7 +2,7 @@ import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getAuth, signInAnonymously, signOut, onAuthStateChanged, User, connectAuthEmulator } from 'firebase/auth';
 import { getFirestore, connectFirestoreEmulator } from 'firebase/firestore';
 import { initializeAppCheck, ReCaptchaEnterpriseProvider } from 'firebase/app-check';
-import { Analytics, getAnalytics, isSupported as isAnalyticsSupported, logEvent } from 'firebase/analytics';
+import { Analytics, initializeAnalytics, isSupported as isAnalyticsSupported, logEvent } from 'firebase/analytics';
 
 
 const getViteFirebaseEnvVar = (key: string): string | undefined => {
@@ -90,18 +90,33 @@ const analyticsReady: Promise<Analytics | null> =
   getEnvVar('VITE_USE_FIREBASE_EMULATOR') !== 'true' &&
   !/^\/admin\/?$/.test(window.location.pathname)
     ? isAnalyticsSupported()
-        .then((ok) => (analytics = ok ? getAnalytics(app) : null))
+        // No automatic page view: logScreenView records every screen, including the first.
+        .then((ok) => (analytics = ok ? initializeAnalytics(app, { config: { send_page_view: false } }) : null))
         .catch((err) => {
           console.warn('[Analytics] Could not start:', err);
           return null;
         })
     : Promise.resolve(null);
 
+// Campaign tags on the address the visit arrived on, read before the app tidies the address. Only these are kept,
+// because the rest of a query can name a profile or a post.
+const campaignQuery = (() => {
+  if (typeof window === 'undefined') return '';
+  const kept = [...new URLSearchParams(window.location.search)].filter(([name]) =>
+    /^(utm_(source|medium|campaign|term|content|id)|gclid|dclid|gbraid|wbraid)$/.test(name),
+  );
+  return kept.length ? `?${new URLSearchParams(kept)}` : '';
+})();
+let campaignSent = false;
+
 /** Records a screen in Analytics. The app has no URL routes, so each view counts as a page. */
 export function logScreenView(screen: string): void {
   analyticsReady.then((a) => {
     if (!a) return;
-    logEvent(a, 'page_view', { page_title: screen, page_location: `${window.location.origin}/#${screen}` });
+    // The first page view carries the campaign tags, which is how Analytics credits the visit to a campaign.
+    const query = campaignSent ? '' : campaignQuery;
+    campaignSent = true;
+    logEvent(a, 'page_view', { page_title: screen, page_location: `${window.location.origin}/${query}#${screen}` });
   });
 }
 
