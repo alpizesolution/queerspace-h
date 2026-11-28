@@ -27,6 +27,7 @@ import {
 import { auth, db } from '../lib/firebase.ts';
 import type { ReportStatus, SuggestionStatus } from './adminInboxService.ts';
 import { isFreshQueueEntry } from './liveMatchService.ts';
+import type { EchoReportTarget } from '../utils/echoReport.ts';
 
 /**
  * Admin page data. Every read and write here is also guarded by firestore.rules:
@@ -307,6 +308,30 @@ export async function loadFlaggedUnsaid(): Promise<AdminUnsaidPost[]> {
       expiresAt: data.expiresAt ? toMillis(data.expiresAt) : null,
     };
   });
+}
+
+export type ReportedEchoContent =
+  | { status: 'gone' }
+  /** `text` and `flags` are the Echo's; `reply` is the reported reply's words, or null when the Echo itself was reported. */
+  | { status: 'found'; kind: string; text: string; flags: number; reply: string | null };
+
+/** The words a report is about, as they are now. Throws when they cannot be read. */
+export async function loadReportedEcho({ postId, replyId }: EchoReportTarget): Promise<ReportedEchoContent> {
+  if (!db) throw new Error('Database unavailable');
+  const [post, reply] = await Promise.all([
+    getDoc(doc(db, 'unsaid', postId)),
+    replyId ? getDoc(doc(db, 'unsaid', postId, 'replies', replyId)) : null,
+  ]);
+  // A removed Echo takes its replies out of view, so a reply under one counts as removed too.
+  if (!post.exists() || (reply && !reply.exists())) return { status: 'gone' };
+  const data = post.data();
+  return {
+    status: 'found',
+    kind: String(data.kind ?? 'vent'),
+    text: String(data.text ?? ''),
+    flags: Number(data.flags) || 0,
+    reply: reply ? String(reply.data()?.text ?? '') : null,
+  };
 }
 
 export async function restoreUnsaid(id: string): Promise<void> {

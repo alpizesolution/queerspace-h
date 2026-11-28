@@ -1,9 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Ban, Check, Eye, RotateCcw, Trash2, X } from 'lucide-react';
-import { deleteInboxItem, loadDisplayName, setInboxStatus } from '../services/adminService.ts';
+import { deleteInboxItem, loadDisplayName, loadReportedEcho, removeUnsaid, setInboxStatus, type ReportedEchoContent } from '../services/adminService.ts';
 import type { AdminReport, AdminSuggestion, ReportStatus, SuggestionStatus } from '../services/adminInboxService.ts';
 import { liftSuspension, loadSuspensions, suspendUser, type Suspension } from '../services/suspensionService.ts';
-import { needsCrisisSupport } from '../services/unsaidService.ts';
+import { deleteUnsaidReply, needsCrisisSupport } from '../services/unsaidService.ts';
+import { echoReportTarget, type EchoReportTarget } from '../utils/echoReport.ts';
+import { ReportedEcho } from './ReportedEcho.tsx';
 import { grantAgeReviewClearance } from '../services/ageReviewService.ts';
 import { getReviewStates, type ReviewState } from '../services/birthdayCorrectionService.ts';
 import { isAgeReview } from '../utils/ageReview.ts';
@@ -247,7 +249,7 @@ export function isUrgentReport(r: AdminReport, reportsAboutTarget: number): bool
 
 function describeTarget(r: AdminReport, names: Record<string, string | null>): string {
   if (r.reason.startsWith('Unsaid reply:')) return 'Echo reply';
-  if (r.reason.startsWith('Unsaid:')) return 'Unsaid post';
+  if (r.reason.startsWith('Unsaid:')) return 'Echo';
   if (r.targetType === 'user') return names[r.targetId] ? `User “${names[r.targetId]}”` : 'User';
   if (r.targetType === 'message') return 'Message';
   return 'Post';
@@ -268,6 +270,8 @@ export const ReportsPage: React.FC<PageProps<AdminReport> & { onOpenSupport: (ui
   const [suspensions, setSuspensions] = useState<Record<string, Suspension>>({});
   // What the server holds about each age-review member (undefined while loading, null when it could not be read).
   const [reviews, setReviews] = useState<Record<string, ReviewState | null>>({});
+  // The reported Echoes and replies, by report target (undefined while loading, null when it could not be read).
+  const [echoes, setEchoes] = useState<Record<string, ReportedEchoContent | null | undefined>>({});
   const { run, notice } = useActionError();
   useFocusItem(focusId, items, (r: AdminReport) => r.status, setFilter, onFocusHandled);
   const counts = useMemo(() => {
@@ -306,6 +310,46 @@ export const ReportsPage: React.FC<PageProps<AdminReport> & { onOpenSupport: (ui
     missing.forEach((id) => loadDisplayName(id).then((name) => setNames((prev) => ({ ...prev, [id]: name }))));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visible.map((r) => r.id).join()]);
+
+  const loadEcho = (key: string, target: EchoReportTarget) => {
+    setEchoes((prev) => ({ ...prev, [key]: undefined }));
+    loadReportedEcho(target)
+      .then((content) => setEchoes((prev) => ({ ...prev, [key]: content })))
+      .catch((err) => {
+        console.warn('[Admin] Could not load a reported Echo:', err);
+        setEchoes((prev) => ({ ...prev, [key]: null }));
+      });
+  };
+
+  useEffect(() => {
+    const wanted = new Map<string, EchoReportTarget>();
+    visible.forEach((r) => {
+      const target = echoReportTarget(r);
+      if (target && !(r.targetId in echoes)) wanted.set(r.targetId, target);
+    });
+    wanted.forEach((target, key) => loadEcho(key, target));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible.map((r) => r.id).join()]);
+
+  const confirmRemoveEcho = (key: string, { postId, replyId }: EchoReportTarget) =>
+    onConfirm({
+      title: replyId ? 'Remove this reply?' : 'Remove this Echo?',
+      message: 'It disappears for everyone right away. The report stays until you resolve it.',
+      confirmLabel: 'Remove',
+      run: () =>
+        run(async () => {
+          if (!replyId) await removeUnsaid(postId);
+          else if (!(await deleteUnsaidReply(postId, replyId))) throw new Error('Could not remove the reply');
+          // Removing an Echo also settles the reports about its replies.
+          setEchoes((prev) => {
+            const next = { ...prev };
+            Object.keys(next)
+              .filter((k) => k === key || (!replyId && k.startsWith(`${postId}/`)))
+              .forEach((k) => (next[k] = { status: 'gone' }));
+            return next;
+          });
+        }),
+    });
 
   const confirmSuspend = (r: AdminReport) =>
     onConfirm({
@@ -356,7 +400,7 @@ export const ReportsPage: React.FC<PageProps<AdminReport> & { onOpenSupport: (ui
           </span>
         )}
       </div>
-      <p className="text-[length:calc(13px_*_var(--fs,1))] text-muted mb-4">Flagged Unsaid posts can be restored or removed under Moderation.</p>
+      <p className="text-[length:calc(13px_*_var(--fs,1))] text-muted mb-4">Flagged Echoes can also be restored under Moderation.</p>
       {liveError && <LiveNotice onRetry={onRetryLive} />}
       {notice}
       <FilterChips label="Report status" options={REPORT_FILTERS} value={filter} counts={counts} onChange={setFilter} />
@@ -368,6 +412,7 @@ export const ReportsPage: React.FC<PageProps<AdminReport> & { onOpenSupport: (ui
         <ul className="space-y-3">
           {visible.map((r) => {
             const urgent = isUrgentReport(r, reportCounts[r.targetId] ?? 0);
+            const echo = echoReportTarget(r);
             return (
               <li key={r.id} id={`inbox-item-${r.id}`} className={`card p-4 transition-shadow ${urgent ? '!border-danger/60' : ''}`}>
                 <div className="flex items-center gap-2 mb-2 flex-wrap">
@@ -394,6 +439,14 @@ export const ReportsPage: React.FC<PageProps<AdminReport> & { onOpenSupport: (ui
                 <p className="text-[length:calc(12px_*_var(--fs,1))] text-subtle mt-1 font-mono break-all">
                   {r.targetType === 'user' ? 'user' : 'id'}: {r.targetId}
                 </p>
+                {echo && (
+                  <ReportedEcho
+                    isReply={echo.replyId !== null}
+                    content={echoes[r.targetId]}
+                    onRetry={() => loadEcho(r.targetId, echo)}
+                    onRemove={() => confirmRemoveEcho(r.targetId, echo)}
+                  />
+                )}
                 {r.targetType === 'user' && isAgeReview(r.reason) && <AgeReviewHelp review={reviews[r.targetId]} onOpenSupport={() => onOpenSupport(r.targetId)} onAllow={() => confirmAllowRetry(r)} />}
                 <div className="flex flex-wrap gap-2 mt-3">
                   {r.status === 'open' && (
