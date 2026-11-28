@@ -1,9 +1,18 @@
 $ErrorActionPreference = 'Stop'
 
-$expectedCommit = '5a5bfe71291554d580b027c3eebd5cb29a368dd4'
-$commit = (& git -C $PSScriptRoot rev-parse HEAD 2>$null).Trim()
-if ($LASTEXITCODE -ne 0 -or $commit -ne $expectedCommit) {
-  throw "Checkout must remain pinned to $expectedCommit; current HEAD is $commit"
+# Build only committed code from the branch the live site is released from, so an image tag names what is in it.
+$releaseBranch = 'live/cloud-run'
+$branch = "$(& git -C $PSScriptRoot rev-parse --abbrev-ref HEAD 2>$null)".Trim()
+if ($LASTEXITCODE -ne 0 -or $branch -ne $releaseBranch) {
+  throw "Build from the $releaseBranch branch; this checkout is on '$branch'. No build config was generated."
+}
+$changes = @(& git -C $PSScriptRoot status --porcelain)
+if ($LASTEXITCODE -ne 0 -or $changes.Count -gt 0) {
+  throw "Commit or set aside local changes first ($($changes.Count) found); no build config was generated."
+}
+$commit = "$(& git -C $PSScriptRoot rev-parse --short=7 HEAD)".Trim()
+if ($LASTEXITCODE -ne 0 -or -not $commit) {
+  throw 'Could not read the current commit; no build config was generated.'
 }
 
 $buildNames = @(
@@ -13,6 +22,7 @@ $buildNames = @(
   'VITE_FIREBASE_STORAGE_BUCKET',
   'VITE_FIREBASE_MESSAGING_SENDER_ID',
   'VITE_FIREBASE_APP_ID',
+  'VITE_FIREBASE_MEASUREMENT_ID',
   'VITE_ATLAS_TILE_URL',
   'VITE_ATLAS_TILE_TONE',
   'VITE_ATLAS_LABELS_URL',
@@ -78,7 +88,7 @@ foreach ($relativePath in $dotenvFiles) {
   }
 }
 
-# This checkout is pinned to Firebase project queerkscape. Keep that value if
+# This checkout builds for Firebase project queerkscape. Keep that value if
 # present locally, reject a different project, and supply the known ID if absent.
 if (-not $values.ContainsKey('VITE_FIREBASE_PROJECT_ID') -or
     [string]::IsNullOrWhiteSpace($values['VITE_FIREBASE_PROJECT_ID'])) {
@@ -104,6 +114,7 @@ $requiredNonEmpty = @(
   'VITE_FIREBASE_STORAGE_BUCKET',
   'VITE_FIREBASE_MESSAGING_SENDER_ID',
   'VITE_FIREBASE_APP_ID',
+  'VITE_FIREBASE_MEASUREMENT_ID',
   'VITE_ATLAS_TILE_URL'
 )
 $missing = @($requiredNonEmpty | Where-Object { [string]::IsNullOrWhiteSpace($values[$_]) })
@@ -117,6 +128,10 @@ foreach ($name in $buildNames) {
   }
 }
 
+if ($values['VITE_FIREBASE_MEASUREMENT_ID'] -notmatch '^G-[A-Z0-9]+$') {
+  throw 'VITE_FIREBASE_MEASUREMENT_ID must be a Google Analytics ID (G-...); no build config was generated.'
+}
+
 $tileUrl = $values['VITE_ATLAS_TILE_URL']
 if ($tileUrl -notmatch '^https://basemaps\.cartocdn\.com/(?:[^?#]*/)?dark_nolabels/.*\{z\}.*\{x\}.*\{y\}') {
   throw 'VITE_ATLAS_TILE_URL must be the existing HTTPS Carto dark_nolabels template with {z}, {x}, and {y}; no build config was generated.'
@@ -126,7 +141,9 @@ if (-not [string]::IsNullOrWhiteSpace($values['VITE_ATLAS_LABELS_URL']) -and
   throw 'VITE_ATLAS_LABELS_URL must remain the existing HTTPS tile template; no build config was generated.'
 }
 
-$image = 'asia-southeast1-docker.pkg.dev/queerkscape/queerspace/queerspace:5a5bfe7'
+# The time keeps a rebuild of the same commit (say with a changed setting) from replacing an earlier image.
+$tag = "$commit-$([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss'))"
+$image = "asia-southeast1-docker.pkg.dev/queerkscape/queerspace/queerspace:$tag"
 $lines = @(
   'steps:'
   "- name: 'gcr.io/cloud-builders/docker'"
@@ -148,7 +165,7 @@ $configPath = Join-Path ([IO.Path]::GetTempPath()) ("queerspace-cloudbuild-{0}.y
 $encoding = New-Object -TypeName System.Text.UTF8Encoding -ArgumentList @($false)
 [IO.File]::WriteAllText($configPath, ($lines -join "`n") + "`n", $encoding)
 
-# Confirm all ten argument names are in the actual generated file, without
+# Confirm all eleven argument names are in the actual generated file, without
 # displaying or logging any value contained in it.
 $generatedConfig = [IO.File]::ReadAllText($configPath)
 $missingArgs = @($buildNames | Where-Object { $generatedConfig.IndexOf("--build-arg=$_=", [StringComparison]::Ordinal) -lt 0 })
@@ -159,7 +176,8 @@ if ($missingArgs.Count -gt 0) {
 }
 
 $command = 'cd /d "{0}" && gcloud builds submit . --project=queerkscape --region=asia-southeast1 --config="{1}"' -f $PSScriptRoot, $configPath
-Write-Host 'All ten Firebase and Atlas build arguments are present. Values were not displayed.'
+Write-Host 'All eleven Firebase and Atlas build arguments are present. Values were not displayed.'
+Write-Host "Image to be built: $image"
 Write-Host "Temporary Cloud Build config: $configPath"
 Write-Host 'Command to run separately (not executed):'
 Write-Host $command
