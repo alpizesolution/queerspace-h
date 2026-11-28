@@ -105,6 +105,10 @@ export function logScreenView(screen: string): void {
   });
 }
 
+// The sign-in that is under way, if any. Several parts of the app ask at once on a first visit, and each separate
+// signInAnonymously call made before the first one finishes creates another account.
+let pendingAnonymousSignIn: Promise<User> | null = null;
+
 export async function ensureAnonymousAuth(): Promise<User | null> {
   if (!auth) return null;
 
@@ -116,8 +120,11 @@ export async function ensureAnonymousAuth(): Promise<User | null> {
       return auth.currentUser;
     }
 
-    const cred = await signInAnonymously(auth);
-    return cred.user;
+    // Everyone who arrives while this runs shares it. It is cleared afterwards, so a failure can be retried.
+    pendingAnonymousSignIn ??= signInAnonymously(auth)
+      .then((cred) => cred.user)
+      .finally(() => { pendingAnonymousSignIn = null; });
+    return await pendingAnonymousSignIn;
   } catch (err) {
     console.warn('Firebase Anonymous Sign-In failed or pending setup:', err);
     return null;
