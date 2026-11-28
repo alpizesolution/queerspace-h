@@ -88,7 +88,7 @@ test('public posts come from the existing collection and rules, say so when ther
   assert.match(sections, /<ExpandableText text=\{post\.content\}/);
   assert.doesNotMatch(sections.slice(0, sections.indexOf('export const ProfileLookingFor')), /posts\.length === 0\) return null;/,'an empty profile is no longer hidden: it says "No public posts yet"');
   const indexes = JSON.parse(read('firestore.indexes.json')).indexes.filter((i) => i.collectionGroup === 'community_posts');
-  assert.deepEqual(indexes.map((i) => i.fields.map((f) => `${f.fieldPath}:${f.order}`).join(',')), ['authorId:ASCENDING,timestamp:DESCENDING']);
+  assert.deepEqual(indexes.map((i) => i.fields.map((f) => `${f.fieldPath}:${f.order}`).join(',')), ['authorId:ASCENDING,timestamp:DESCENDING', 'authorId:ASCENDING,stardustCount:ASCENDING']);
 });
 
 test('Looking For on a profile reuses the board\'s card pieces, covers mature posts, and leaves paused posts out for visitors', () => {

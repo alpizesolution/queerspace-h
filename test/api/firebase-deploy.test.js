@@ -40,7 +40,7 @@ test('missing indexes are found, including the profile posts index, and the proj
   const live = local.map((i) => ({ ...i, fields: [...i.fields, { fieldPath: '__name__', order: 'ASCENDING' }] }));
   assert.deepEqual(missingIndexes(local, live), [], 'a project that has them all is complete');
   const withoutPosts = live.filter((i) => i.collectionGroup !== 'community_posts');
-  assert.deepEqual(missingIndexes(local, withoutPosts).map((i) => i.collectionGroup), ['community_posts']);
+  assert.deepEqual(missingIndexes(local, withoutPosts).map((i) => i.collectionGroup), ['community_posts', 'community_posts'], 'the profile index and the Stardust index');
 
   const wrongOrder = live.map((i) => (i.collectionGroup === 'community_posts' ? { ...i, fields: i.fields.map((f) => (f.fieldPath === 'timestamp' ? { ...f, order: 'ASCENDING' } : f)) } : i));
   assert.deepEqual(missingIndexes(local, wrongOrder).map((i) => i.collectionGroup), ['community_posts'], 'the wrong sort direction is not the same index');
