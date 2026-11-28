@@ -4,9 +4,25 @@ import { getFirestore, connectFirestoreEmulator } from 'firebase/firestore';
 import { initializeAppCheck, ReCaptchaEnterpriseProvider } from 'firebase/app-check';
 import { Analytics, getAnalytics, isSupported as isAnalyticsSupported, logEvent } from 'firebase/analytics';
 
+
+const getViteFirebaseEnvVar = (key: string): string | undefined => {
+  switch (key) {
+    case 'VITE_FIREBASE_API_KEY': return import.meta.env.VITE_FIREBASE_API_KEY;
+    case 'VITE_FIREBASE_AUTH_DOMAIN': return import.meta.env.VITE_FIREBASE_AUTH_DOMAIN;
+    case 'VITE_FIREBASE_DATABASE_URL': return import.meta.env.VITE_FIREBASE_DATABASE_URL;
+    case 'VITE_FIREBASE_PROJECT_ID': return import.meta.env.VITE_FIREBASE_PROJECT_ID;
+    case 'VITE_FIREBASE_STORAGE_BUCKET': return import.meta.env.VITE_FIREBASE_STORAGE_BUCKET;
+    case 'VITE_FIREBASE_MESSAGING_SENDER_ID': return import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID;
+    case 'VITE_FIREBASE_APP_ID': return import.meta.env.VITE_FIREBASE_APP_ID;
+    case 'VITE_FIREBASE_MEASUREMENT_ID': return import.meta.env.VITE_FIREBASE_MEASUREMENT_ID;
+    case 'VITE_FIREBASE_APPCHECK_SITE_KEY': return import.meta.env.VITE_FIREBASE_APPCHECK_SITE_KEY;
+    default: return undefined;
+  }
+};
+
 const getEnvVar = (key: string): string | undefined => {
   if (typeof import.meta !== 'undefined' && import.meta.env) {
-    return import.meta.env[key];
+    return getViteFirebaseEnvVar(key);
   }
   if (typeof process !== 'undefined' && process.env) {
     return process.env[key];

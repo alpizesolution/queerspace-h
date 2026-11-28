@@ -31,30 +31,10 @@ const FAQS: { q: string; a: React.ReactNode }[] = [
     q: 'How do I change my name or avatar?',
     a: (
       <>
-        Tap your <Strong>animal avatar at the top right</Strong>. Type a new name or tap the dice for a
-        random pseudonym, tap the avatar to shuffle it, then <Strong>Save profile</Strong>. Your new name
-        shows on everything you post from then on; older posts keep the name they were posted with.
-      </>
-    ),
-  },
-  {
-    q: 'How do I post in Cosmos?',
-    a: (
-      <>
-        Open <Strong>Cosmos</Strong> and tap <Strong>New post</Strong>. Add a title, what's on your mind,
-        a category and up to 4 tags, then <Strong>Post</Strong>. Everyone sees it right away and can like or
-        reply. You can post once every 30 seconds, and delete your own post with the trash icon.
-      </>
-    ),
-  },
-  {
-    q: 'What is Echoes? Can people see who wrote it?',
-    a: (
-      <>
-        Echoes is for things you can't say out loud. Pick <Strong>Vent</Strong> or{' '}
-        <Strong>Confession</Strong>, write it and tap <Strong>Let it out</Strong>. No name or avatar is
-        shown. Echoes stay visible until you delete them or moderation removes them, and you can post once a minute.
-        Links, @handles and phone numbers are blocked to keep everyone anonymous.
+        Tap the <Strong>menu</Strong> at the top right, tap your name (<Strong>My profile</Strong>), then{' '}
+        <Strong>Edit profile</Strong>. Type a new name or tap the dice for a random pseudonym, tap the avatar
+        to shuffle it, then <Strong>Save profile</Strong>. Your new name shows on what you post from then on;
+        older posts keep the name they were posted with.
       </>
     ),
   },
@@ -62,9 +42,74 @@ const FAQS: { q: string; a: React.ReactNode }[] = [
     q: 'How does 1-on-1 chat work?',
     a: (
       <>
-        Tap <Strong>Find Your Star</Strong> and we'll pair you with another star who's online right now.
-        Swipe a message right to reply to it, or tap it to react. Chats end when either of you leaves, and
-        nothing is kept afterwards.
+        Tap <Strong>Find Your Star</Strong> and we'll pair you with someone who's online right now. Swipe a
+        message right to reply, or tap it to react. Tap <Strong>Next star</Strong> to skip. Chats end when
+        either of you leaves. To keep in touch, <Strong>send a Signal</Strong> while you're chatting; they
+        choose whether to accept.
+      </>
+    ),
+  },
+  {
+    q: 'What is Galaxy?',
+    a: (
+      <>
+        <Strong>Galaxy</Strong> is the public room, where everyone there can see what you write, so be kind.
+        Send messages or GIFs, swipe a message right to reply, or tap it to react. Your name and avatar appear
+        with your messages.
+      </>
+    ),
+  },
+  {
+    q: 'What are Signals and where is my inbox?',
+    a: (
+      <>
+        Signals are your private connections. Tap the <Strong>Inbox</Strong> icon at the top to see requests
+        and conversations. Besides text, you can send photos, GIFs, stickers, Comfort Cards, tests and Two
+        Truths and a Lie.
+      </>
+    ),
+  },
+  {
+    q: 'How do photos in Signals work?',
+    a: (
+      <>
+        Tap the photo button, choose a JPEG, PNG or WebP picture, and pick <Strong>3, 5 or 8 seconds</Strong>.
+        The other person can open it once, for that long. Unopened photos expire after 24 hours. We can't
+        fully prevent screenshots or someone photographing their screen, so only send what you're comfortable
+        with.
+      </>
+    ),
+  },
+  {
+    q: 'How do I post in Cosmos?',
+    a: (
+      <>
+        Open <Strong>Cosmos</Strong>, tap <Strong>New post</Strong>, and choose <Strong>Community</Strong> or{' '}
+        <Strong>Looking For</Strong>. Add a title, your message, a category and up to 4 tags, then{' '}
+        <Strong>Post</Strong>. You can post once every 30 seconds (once a minute in Looking For) and delete
+        your own posts. On a Looking For post, others can send you a connection Signal.
+      </>
+    ),
+  },
+  {
+    q: 'What is Echoes? Can people see who wrote it?',
+    a: (
+      <>
+        Echoes is for things you can't say out loud. Tap <Strong>Write an Echo</Strong>, pick a category such
+        as Confession, Vent or Need Advice, then <Strong>Let it out</Strong>. No name or avatar is shown,
+        including on replies. Some categories allow replies; others allow reactions only. You can post once a
+        minute. Links, @handles and phone numbers are blocked. Echoes stay until you delete them or moderation
+        removes them.
+      </>
+    ),
+  },
+  {
+    q: 'What is Atlas?',
+    a: (
+      <>
+        <Strong>Atlas</Strong> is a shared map of memories. Tap <Strong>New memory</Strong>, choose a spot,
+        add a few words, a date and an optional photo, and post with your profile or anonymously. Memories are
+        public, and the location is rounded to about 1 km.
       </>
     ),
   },
@@ -72,8 +117,9 @@ const FAQS: { q: string; a: React.ReactNode }[] = [
     q: 'Do I need an account?',
     a: (
       <>
-        No. You get an anonymous ID automatically. It lives in this browser, so clearing site data or
-        switching phones starts you fresh with a new name.
+        No. You get an anonymous account that stays in this browser. If you clear site data or switch devices,
+        you start fresh. <Strong>Signing out</Strong> also removes your profile and connections from this
+        device, and they can't be brought back.
       </>
     ),
   },
@@ -81,8 +127,18 @@ const FAQS: { q: string; a: React.ReactNode }[] = [
     q: 'Someone made me uncomfortable. What do I do?',
     a: (
       <>
-        In a chat, tap the <Strong>shield</Strong> to report and block. They can't match with you again. On
-        posts, tap the <Strong>flag</Strong>. Our team reviews every report.
+        In a 1-on-1 chat, tap the <Strong>shield</Strong> to report and block; they can't match with you
+        again. On a member's profile, use <Strong>⋯</Strong> to report or block. You can also report posts and
+        Echoes. You can reach our team through <Strong>Chat with us</Strong> in the menu.
+      </>
+    ),
+  },
+  {
+    q: 'Can I send a picture to the support team?',
+    a: (
+      <>
+        Yes. In <Strong>Chat with us</Strong>, tap the attach button. These pictures have no timer and stay in
+        the support conversation.
       </>
     ),
   },
