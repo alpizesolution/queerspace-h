@@ -22,6 +22,10 @@ import { NSFW_CARD_TEXT, type NsfwCard } from '../utils/nsfwCards.ts';
 import type { NsfwPreference } from '../utils/nsfwPreference.ts';
 import { TwoTruthsCard, TwoTruthsCreator, TwoTruthsIcon } from './TwoTruthsGame.tsx';
 import { VibeChip } from './CurrentVibe.tsx';
+import PurityTestPage from './PurityTestPage.tsx';
+import { PurityScoreBubble } from './PurityScoreBubble.tsx';
+import type { PurityResult } from '../utils/purityResult.ts';
+import { loadPurityResult } from '../utils/purityResult.ts';
 import { useMemberVibe } from '../hooks/useMemberVibe.ts';
 import { gameProblemText, parseGame, type Challenge } from '../utils/twoTruths.ts';
 import { gifSendProblemText, type GifInfo } from '../utils/gif.ts';
@@ -179,6 +183,7 @@ export const SignalsConversation: React.FC<SignalsConversationProps> = ({ pairId
   const [cardsOpen, setCardsOpen] = useState(false);
   const [testsOpen, setTestsOpen] = useState(false);
   const [gameOpen, setGameOpen] = useState(false);
+  const [purityOpen, setPurityOpen] = useState(false);
   /** Games with a guess on its way, and the reason a guess did not go through. */
   const [guessing, setGuessing] = useState<Set<string>>(() => new Set());
   const [guessErrors, setGuessErrors] = useState<Record<string, string>>({});
@@ -518,7 +523,7 @@ export const SignalsConversation: React.FC<SignalsConversationProps> = ({ pairId
         messageId: item.id,
         // A GIF goes by its GIPHY id only; the server finds the picture and its address itself.
         // A Comfort Card goes by its id alone; the server supplies the question.
-        ...(item.challenge ? { kind: 'game', game: item.challenge } : item.cardId ? { kind: 'card', cardId: item.cardId } : item.stickerId ? { kind: 'sticker', stickerId: item.stickerId } : item.gif ? { kind: 'gif', gifId: item.gif.id } : { text: item.text }),
+        ...(item.challenge ? { kind: 'game', game: item.challenge } : item.purity ? { kind: 'purity', purity: item.purity } : item.cardId ? { kind: 'card', cardId: item.cardId } : item.stickerId ? { kind: 'sticker', stickerId: item.stickerId } : item.gif ? { kind: 'gif', gifId: item.gif.id } : { text: item.text }),
         ...(item.replyTo ? { replyTo: { messageId: item.replyTo.messageId, text: item.replyTo.text, sender: item.replyTo.sender } } : {}),
       });
       setMessages((current) => mergeMessages(current, [result]));
@@ -605,6 +610,12 @@ export const SignalsConversation: React.FC<SignalsConversationProps> = ({ pairId
     setPending((list) => [...list, item]);
     setError(null);
     enqueue(item);
+  };
+
+  const sendPurity = (result: PurityResult) => {
+    if (ended) return;
+    const item: PendingMessage = { id: crypto.randomUUID(), text: 'Sapphic Purity Score', purity: result, replyTo: null, status: 'sending', retryable: true, createdAt: Date.now() };
+    setPurityOpen(false); setTestsOpen(false); setPending((list) => [...list, item]); setError(null); enqueue(item);
   };
 
   /** Sends the chosen NSFW Card. Same outbox as a Comfort Card; its text is the neutral line, never the question. */
@@ -901,8 +912,10 @@ export const SignalsConversation: React.FC<SignalsConversationProps> = ({ pairId
                               time={formatTime(message.createdAt)}
                               onGuess={(index) => void guessGame(message, index)}
                             />
+                          ) : message.kind === 'purity' && message.purity ? (
+                            <PurityScoreBubble result={message.purity} mine={mine} time={formatTime(message.createdAt)} onTakeTest={() => setPurityOpen(true)} />
                           ) : message.kind === 'test' && message.test ? (
-                            <TestInviteBubble messageId={message.id} testId={message.test.id} mine={mine} invitedBy={mine ? 'you' : partnerName} time={formatTime(message.createdAt)} />
+                            <TestInviteBubble messageId={message.id} testId={message.test.id} mine={mine} invitedBy={mine ? 'you' : partnerName} time={formatTime(message.createdAt)} onInternal={() => setPurityOpen(true)} />
                           ) : message.kind === 'card' && message.card?.deck === 'nsfw' ? (
                             <NsfwCardBubble
                               card={message.card}
@@ -1094,6 +1107,7 @@ export const SignalsConversation: React.FC<SignalsConversationProps> = ({ pairId
           }}
         />
       )}
+      {purityOpen && !ended && <div className="fixed inset-0 z-50 overflow-y-auto bg-ink"><PurityTestPage initialResult={loadPurityResult()} onComplete={sendPurity} sendLabel={`Send Score to ${partnerName}`} /></div>}
       {cardsOpen && !ended && <ComfortCardPicker onSend={sendCard} onClose={() => setCardsOpen(false)} nsfwPreference={nsfwPreference} onSendNsfw={sendNsfwCard} onOpenSettings={onOpenSettings ? () => { setCardsOpen(false); onOpenSettings(); } : undefined} />}
       {gameOpen && !ended && <TwoTruthsCreator onSend={sendGame} onClose={() => setGameOpen(false)} />}
       {viewingPhoto && (

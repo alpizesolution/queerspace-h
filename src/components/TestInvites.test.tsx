@@ -125,16 +125,16 @@ test('choosing a test sends ONE invitation into this conversation with a stable 
   let release: () => void = noop;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   picker(async (t, m) => { calls.push([t, m]); await gate; return null; });
-  const row = screen.getByRole('button', { name: 'Invite to Rice Purity Test' });
+  const row = screen.getByRole('button', { name: 'Invite to Sapphic Purity Test' });
   fireEvent.click(row);
   fireEvent.click(row);
   fireEvent.click(screen.getByRole('button', { name: 'Invite to BDSM Test' }));
   assert.equal(calls.length, 1, 'a second tap, or another choice, while one is sending does nothing');
   await act(async () => { release(); });
-  await waitFor(() => assert.ok(screen.getByRole('button', { name: 'Invited to Rice Purity Test' })));
-  fireEvent.click(screen.getByRole('button', { name: 'Invited to Rice Purity Test' }));
+  await waitFor(() => assert.ok(screen.getByRole('button', { name: 'Invited to Sapphic Purity Test' })));
+  fireEvent.click(screen.getByRole('button', { name: 'Invited to Sapphic Purity Test' }));
   assert.equal(calls.length, 1, 'an invitation already sent is not sent again');
-  assert.equal(calls[0][0], 'rice-purity-test');
+  assert.equal(calls[0][0], 'sapphic-purity-test');
   assert.ok(calls[0][1].length >= 8);
 });
 
@@ -160,7 +160,7 @@ const setupFetch = (posts: Record<string, unknown>[], messages: unknown[] = []) 
     if (init?.method === 'POST') {
       const body = JSON.parse(String(init.body));
       posts.push(body);
-      if (body.kind === 'test') return { ok: true, status: 201, json: async () => ({ id: body.messageId, senderId: 'alice', text: 'Test invitation: Rice Purity Test', kind: 'test', test: { id: body.testId }, createdAt: new Date().toISOString(), replyTo: null, reactions: [] }) };
+      if (body.kind === 'test') return { ok: true, status: 201, json: async () => ({ id: body.messageId, senderId: 'alice', text: 'Test invitation: Sapphic Purity Test', kind: 'test', test: { id: body.testId }, createdAt: new Date().toISOString(), replyTo: null, reactions: [] }) };
       return { ok: true, status: 200, json: async () => ({}) };
     }
     return { ok: true, status: 200, json: async () => (String(url).includes('view=messages') ? { messages: String(url).includes('after=') ? [] : messages, cursor: new Date().toISOString(), olderCursor: null } : {}) };
@@ -185,12 +185,12 @@ test('inviting from the composer sends an ordinary send-message of kind "test" f
   setupFetch(posts, [{ id: 'm0', senderId: 'bob', text: 'hello', createdAt: '2026-01-01T10:00:00.000Z', replyTo: null, reactions: [] }]);
   render(<SignalsConversation pairId="pair-12345678" partner={{ displayName: 'Luna', avatar: null }} onBack={noop} />);
   fireEvent.click(await screen.findByRole('button', { name: 'Tests' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Invite to Rice Purity Test' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Invite to Sapphic Purity Test' }));
   await waitFor(() => assert.equal(posts.filter((p) => p.kind === 'test').length, 1));
   const sent = posts.find((p) => p.kind === 'test')!;
   assert.deepEqual(Object.keys(sent).sort(), ['action', 'kind', 'messageId', 'pairId', 'testId']);
   assert.equal(sent.pairId, 'pair-12345678');
-  assert.equal(sent.testId, 'rice-purity-test');
+  assert.equal(sent.testId, 'sapphic-purity-test');
   const card = await screen.findByTestId('test-invite');
   assert.match(card.textContent ?? '', /Invited by you/);
   assert.ok(await screen.findByLabelText(/message: hello/), 'the conversation is unchanged');
@@ -206,13 +206,13 @@ test('there is no Tests tab in the inbox any more: only Inbox and Requests', asy
 test('a received invitation appears as the distinct card, and the original conversation stays after tapping Take Test', async () => {
   setupFetch([], [
     { id: 'm0', senderId: 'bob', text: 'hello', createdAt: '2026-01-01T10:00:00.000Z', replyTo: null, reactions: [] },
-    { id: 'm1', senderId: 'bob', text: 'Test invitation: Rice Purity Test', kind: 'test', test: { id: 'rice-purity-test' }, createdAt: '2026-01-01T10:01:00.000Z', replyTo: null, reactions: [] },
+    { id: 'm1', senderId: 'bob', text: 'Test invitation: Sapphic Purity Test', kind: 'test', test: { id: 'sapphic-purity-test' }, createdAt: '2026-01-01T10:01:00.000Z', replyTo: null, reactions: [] },
   ]);
   render(<SignalsConversation pairId="pair-12345678" partner={{ displayName: 'Luna', avatar: null }} onBack={noop} />);
   const card = await screen.findByTestId('test-invite');
   assert.match(card.textContent ?? '', /Invited by Luna/);
   const link = within(card).getByRole('link', { name: /Take Test/ }) as HTMLAnchorElement;
-  assert.equal(link.href, testById('rice-purity-test')!.url);
+  assert.equal(link.href, new URL(testById('sapphic-purity-test')!.url, window.location.href).href);
   fireEvent.click(link);
   assert.ok(await screen.findByLabelText(/message: hello/));
   assert.equal(document.querySelectorAll('iframe').length, 0);

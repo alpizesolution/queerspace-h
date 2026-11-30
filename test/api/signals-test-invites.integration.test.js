@@ -66,12 +66,12 @@ test('a member can send a Test Invitation: stored by id, shaped from the catalog
 
 test('all three tests can be invited, and a forged record still reads from the catalog', { skip }, async () => {
   const { a, invite, load, db, pairId } = await setup();
-  for (const id of ['bdsm-test', 'rice-purity-test', 'attachment-style-quiz']) assert.equal((await invite(a, id)).statusCode, 201, id);
-  await db.doc(`signalsPairs/${pairId}/messages/forged-invite-1`).set({ senderId: a.uid, kind: 'test', test: { id: 'rice-purity-test', url: 'https://evil.example/' }, text: 'click here', createdAt: new Date(), updatedAt: new Date() });
+  for (const id of ['bdsm-test', 'sapphic-purity-test', 'attachment-style-quiz']) assert.equal((await invite(a, id)).statusCode, 201, id);
+  await db.doc(`signalsPairs/${pairId}/messages/forged-invite-1`).set({ senderId: a.uid, kind: 'test', test: { id: 'sapphic-purity-test', url: 'https://evil.example/' }, text: 'click here', createdAt: new Date(), updatedAt: new Date() });
   const seen = (await load(a)).body.messages;
   const forged = seen.find((m) => m.id === 'forged-invite-1');
-  assert.equal(forged.text, 'Test invitation: Rice Purity Test');
-  assert.deepEqual(forged.test, { id: 'rice-purity-test' });
+  assert.equal(forged.text, 'Test invitation: Sapphic Purity Test');
+  assert.deepEqual(forged.test, { id: 'sapphic-purity-test' });
   assert.equal(JSON.stringify(seen).includes('evil.example'), false);
 });
 
@@ -87,8 +87,8 @@ test('forging a test invitation is refused: unknown ids, words, links, extra fie
 
 test('repeated clicks cannot make duplicates: the same message id is one invitation and one unread', { skip }, async () => {
   const { a, b, invite, inboxOf, db, pairId } = await setup();
-  const first = await invite(a, 'rice-purity-test', { messageId: 'invite-message-0001' });
-  const again = await Promise.all([1, 2, 3].map(() => invite(a, 'rice-purity-test', { messageId: 'invite-message-0001' })));
+  const first = await invite(a, 'sapphic-purity-test', { messageId: 'invite-message-0001' });
+  const again = await Promise.all([1, 2, 3].map(() => invite(a, 'sapphic-purity-test', { messageId: 'invite-message-0001' })));
   assert.equal(first.statusCode, 201);
   assert.ok(again.every((r) => r.statusCode === 200 || r.statusCode === 201));
   assert.equal((await db.collection(`signalsPairs/${pairId}/messages`).get()).size, 1);
@@ -99,10 +99,10 @@ test('repeated clicks cannot make duplicates: the same message id is one invitat
 test('invitations page like any message, and are never treated as unread by paging back', { skip }, async () => {
   const { a, b, invite, load, inboxOf, pairId, db } = await setup();
   await db.doc(`signalsInbox/${b.uid}`).set({ unread: { [pairId]: 2 } }, { merge: true });
-  for (let i = 0; i < 3; i += 1) await invite(a, ['bdsm-test', 'rice-purity-test', 'attachment-style-quiz'][i], { messageId: `invite-page-000${i}` });
+  for (let i = 0; i < 3; i += 1) await invite(a, ['bdsm-test', 'sapphic-purity-test', 'attachment-style-quiz'][i], { messageId: `invite-page-000${i}` });
   const before = await inboxOf(b);
   const page = await load(b, { limit: '2' });
-  assert.deepEqual(page.body.messages.map((m) => m.test.id), ['rice-purity-test', 'attachment-style-quiz']);
+  assert.deepEqual(page.body.messages.map((m) => m.test.id), ['sapphic-purity-test', 'attachment-style-quiz']);
   const older = await load(b, { limit: '2', before: page.body.olderCursor });
   assert.deepEqual(older.body.messages.map((m) => m.test.id), ['bdsm-test']);
   assert.deepEqual(await inboxOf(b), before, 'reading history changed no counter');

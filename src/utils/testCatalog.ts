@@ -15,14 +15,16 @@ export interface CatalogTest {
   url: string;
   /** A short emoji used as the test's icon. */
   icon: string;
+  internal?: boolean;
 }
 
-export const TEST_CATALOG: readonly CatalogTest[] = [
+export const TEST_CATALOG: CatalogTest[] = [
   { id: 'bdsm-test', name: 'BDSM Test', description: 'Explore preferences and dynamics.', url: 'https://bdsmtest.org/', icon: '🖤' },
-  { id: 'rice-purity-test', name: 'Rice Purity Test', description: 'A personal experience questionnaire.', url: 'https://ricepuritytest.com/', icon: '🍚' },
+  { id: 'sapphic-purity-test', name: 'Sapphic Purity Test', description: '99 questions tailored for sapphic experiences.', url: '/purity-test', icon: '✨', internal: true },
   { id: 'attachment-style-quiz', name: 'Attachment Style Quiz', description: 'Explore attachment patterns.', url: 'https://www.attachmentproject.com/attachment-style-quiz/', icon: '🔗' },
 ];
 
+// The middle catalog slot is the first-party Sapphic Purity Test.
 const BY_ID = new Map(TEST_CATALOG.map((test) => [test.id, test]));
 
 export const testById = (id: unknown): CatalogTest | null => (typeof id === 'string' ? BY_ID.get(id) ?? null : null);
@@ -38,4 +40,4 @@ export const parseTestInvite = (value: unknown): { id: string } | null => {
 };
 
 /** The shown wording that goes with every invitation and the Tests section: honest about what QUEERSPACE does and does not do. */
-export const TEST_PRIVACY_NOTE = 'Opens an outside website. QUEERSPACE only sends the invitation: it never sees your answers or results, and these are not a diagnosis or a measure of compatibility.';
+export const TEST_PRIVACY_NOTE = 'BDSM Test and Attachment Style Quiz open external websites. Sapphic Purity Test runs inside QUEERSPACE PH; individual answers are never saved or seen by anyone.';

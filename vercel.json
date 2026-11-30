@@ -23,7 +23,9 @@
     { "source": "/atlas", "destination": "/" },
     { "source": "/atlas/", "destination": "/" },
     { "source": "/about", "destination": "/" },
-    { "source": "/about/", "destination": "/" }
+    { "source": "/about/", "destination": "/" },
+    { "source": "/purity-test", "destination": "/" },
+    { "source": "/purity-test/", "destination": "/" }
   ],
   "headers": [
     {

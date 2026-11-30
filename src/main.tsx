@@ -9,15 +9,17 @@ import { auth } from './lib/firebase.ts';
 import { unlockAudioOnFirstTap } from './utils/sound.ts';
 import { installQuotaWatch } from './utils/quotaGuard.ts';
 import { captureAcquisitionSource } from './utils/acquisition.ts';
+import PurityTestPage from './components/PurityTestPage.tsx';
 
 installQuotaWatch();
 
 // The admin page is its own bundle, so regular visitors never download it.
 const AdminApp = lazy(() => import('./admin/AdminApp.tsx'));
 const isAdminRoute = /^\/admin\/?$/.test(window.location.pathname);
+const isPurityTestRoute = /^\/purity-test\/?$/.test(window.location.pathname);
 
 // Remember where a first-time visitor came from (?ref=, referring site) before anything is saved on this device.
-if (!isAdminRoute) captureAcquisitionSource();
+if (!isAdminRoute && !isPurityTestRoute) captureAcquisitionSource();
 
 // /admin installs as its own home-screen app ("QS Admin") that opens straight to the dashboard.
 if (isAdminRoute) {
@@ -35,7 +37,7 @@ if (isAdminRoute) {
 
 createRoot(document.getElementById('root')!).render(
   <ErrorBoundary>
-    {isAdminRoute ? (
+    {isPurityTestRoute ? <PurityTestPage /> : isAdminRoute ? (
       <Suspense fallback={null}>
         <AdminApp />
       </Suspense>

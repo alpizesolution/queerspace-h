@@ -9,7 +9,7 @@ import { checkedTest, mergeMessages, type ThreadMessage } from './signalsThread.
 test('the catalog has exactly the three approved tests with their exact links and descriptions', () => {
   assert.deepEqual(TEST_CATALOG.map((t) => [t.name, t.url, t.description]), [
     ['BDSM Test', 'https://bdsmtest.org/', 'Explore preferences and dynamics.'],
-    ['Rice Purity Test', 'https://ricepuritytest.com/', 'A personal experience questionnaire.'],
+    ['Sapphic Purity Test', '/purity-test', '99 questions tailored for sapphic experiences.'],
     ['Attachment Style Quiz', 'https://www.attachmentproject.com/attachment-style-quiz/', 'Explore attachment patterns.'],
   ]);
   for (const t of TEST_CATALOG) assert.ok(t.url.startsWith('https://') && !/\s/.test(t.url), t.id);
@@ -35,8 +35,8 @@ test('only a catalog id is a test; forged ids and words read as nothing', () => 
     assert.equal(testById(bad), null, String(bad));
     assert.equal(serverTest(bad), null, String(bad));
   }
-  assert.deepEqual(parseTestInvite({ id: 'rice-purity-test', url: 'https://evil.example/' }), { id: 'rice-purity-test' }, 'a link in the record is ignored');
-  assert.deepEqual(shapeStoredTest({ id: 'rice-purity-test', url: 'https://evil.example/' }), { id: 'rice-purity-test' });
+  assert.deepEqual(parseTestInvite({ id: 'sapphic-purity-test', url: 'https://evil.example/' }), { id: 'sapphic-purity-test' }, 'a link in the record is ignored');
+  assert.deepEqual(shapeStoredTest({ id: 'sapphic-purity-test', url: 'https://evil.example/' }), { id: 'sapphic-purity-test' });
   assert.equal(shapeStoredTest({ id: 'x' }), null);
 });
 

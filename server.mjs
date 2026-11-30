@@ -48,7 +48,7 @@ const SEO_REWRITES = new Map([
 ]);
 
 const APP_REWRITES = new Set([
-  '/admin', '/admin/', '/signals', '/signals/', '/atlas', '/atlas/', '/about', '/about/',
+  '/admin', '/admin/', '/signals', '/signals/', '/atlas', '/atlas/', '/about', '/about/', '/purity-test', '/purity-test/',
 ]);
 
 const CSP = "default-src 'self'; script-src 'self' https://www.google.com/recaptcha/ https://www.gstatic.com/recaptcha/ https://apis.google.com https://www.googletagmanager.com https://vercel.live https://cdnjs.buymeacoffee.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com https://cdn.buymeacoffee.com; img-src 'self' data: blob: https://*.giphy.com https://www.gstatic.com https://vercel.live https://vercel.com https://*.google-analytics.com https://*.googletagmanager.com https://cdn.buymeacoffee.com https://basemaps.cartocdn.com https://*.basemaps.cartocdn.com; connect-src 'self' https://*.googleapis.com https://*.firebaseio.com wss://*.firebaseio.com https://www.google.com https://*.google-analytics.com https://*.analytics.google.com https://www.googletagmanager.com https://vercel.live wss://ws-us3.pusher.com; frame-src 'self' https://queerspaceph.com https://www.queerspaceph.com https://www.google.com/recaptcha/ https://recaptcha.google.com https://*.firebaseapp.com https://vercel.live https://www.buymeacoffee.com https://buymeacoffee.com; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'; upgrade-insecure-requests";

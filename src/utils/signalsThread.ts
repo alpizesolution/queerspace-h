@@ -10,6 +10,7 @@ import { NSFW_CARD_TEXT, nsfwCardById, parseNsfwCard } from './nsfwCards.ts';
 import type { PhotoInfo } from './timedPhoto.ts';
 import { STICKER_TEXT, parseSticker } from './stickers.ts';
 import { GAME_TEXT, parseGame, type Challenge, type GameCard } from './twoTruths.ts';
+import type { PurityResult } from './purityResult.ts';
 
 export type Reaction = { emoji: string; count: number; userReacted: boolean };
 
@@ -21,7 +22,7 @@ export type ThreadMessage = {
   replyTo?: { messageId: string; senderId: string; text: string } | null;
   reactions?: Reaction[];
   /** A timed photo: its timer and state. The picture itself is never part of the thread. */
-  kind?: 'photo' | 'gif' | 'card' | 'game' | 'test' | 'sticker';
+  kind?: 'photo' | 'gif' | 'card' | 'game' | 'test' | 'sticker' | 'purity';
   photo?: PhotoInfo;
   /** A Comfort Card: only its id and category; the question is always read from the approved list in the app. */
   /** A Test Invitation: only the test's id; its name, description and link always come from the app's catalog. */
@@ -33,6 +34,7 @@ export type ThreadMessage = {
   sticker?: { id: string; packId: string };
   /** A Two Truths and a Lie challenge. The answer is part of it only once the recipient has guessed. */
   game?: GameCard;
+  purity?: PurityResult;
 };
 
 export type PendingStatus = 'sending' | 'failed';
@@ -49,6 +51,7 @@ export type PendingMessage = {
   cardId?: string;
   /** Set for a Two Truths and a Lie challenge being sent: the statements and the sender's own answer. */
   challenge?: Challenge;
+  purity?: PurityResult;
   replyTo: { messageId: string; text: string; sender: 'self' | 'partner'; senderId: string } | null;
   status: PendingStatus;
   /** Why it failed, in words for the member. */
@@ -121,13 +124,21 @@ export function checkedGame(message: ThreadMessage): ThreadMessage {
   return rest;
 }
 
+export function checkedPurity(message: ThreadMessage): ThreadMessage {
+  if (message.kind !== 'purity') return message;
+  const p = message.purity;
+  if (p && Number.isInteger(p.score) && p.score >= 0 && p.score <= 99 && typeof p.percentage === 'number' && p.percentage >= 0 && p.percentage <= 100 && typeof p.rank === 'string' && typeof p.description === 'string') return message;
+  const { kind: _kind, purity: _purity, ...rest } = message;
+  return rest;
+}
+
 /**
  * Folds messages from the server into the list: a message already shown is replaced in place (a reaction changed),
  * a new one is placed by its time. Nothing is ever dropped, so a slow or out-of-order poll cannot remove a message.
  */
 export function mergeMessages(current: ThreadMessage[], received: ThreadMessage[]): ThreadMessage[] {
   if (!received.length) return current;
-  const incoming = received.map((m) => checkedSticker(checkedTest(checkedGame(checkedCard(checkedGif(m))))));
+  const incoming = received.map((m) => checkedPurity(checkedSticker(checkedTest(checkedGame(checkedCard(checkedGif(m)))))));
   const next = current.slice();
   const index = new Map(next.map((m, i) => [m.id, i]));
   let changed = false;
@@ -159,6 +170,7 @@ export function visibleThread(server: ThreadMessage[], pending: PendingMessage[]
       ...(p.gif ? { kind: 'gif' as const, gif: p.gif } : {}),
       ...(p.stickerId && parseSticker({ id: p.stickerId }) ? { kind: 'sticker' as const, sticker: parseSticker({ id: p.stickerId })! } : {}),
       ...(p.challenge ? { kind: 'game' as const, game: { statements: p.challenge.statements, intro: p.challenge.intro, status: 'open' as const, canGuess: false } } : {}),
+      ...(p.purity ? { kind: 'purity' as const, purity: p.purity } : {}),
       ...(p.cardId && cardById(p.cardId) ? { kind: 'card' as const, card: { id: p.cardId, category: cardById(p.cardId)!.category } } : {}),
       ...(p.cardId && nsfwCardById(p.cardId) ? { kind: 'card' as const, text: NSFW_CARD_TEXT, card: { id: p.cardId, category: nsfwCardById(p.cardId)!.category, deck: 'nsfw' as const } } : {}),
       createdAt: new Date(p.createdAt).toISOString(),

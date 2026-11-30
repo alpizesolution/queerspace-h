@@ -24,6 +24,8 @@ const giphy = sharedGiphy;
 const MAX_MESSAGE_LENGTH = 240;
 const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const CREATE_COOLDOWN_MS = 30 * 1000;
+const PURITY_TEXT = 'Sapphic Purity Score';
+function parsePurity(value) { const p = value && typeof value === 'object' ? value : null; return p && Number.isInteger(p.score) && p.score >= 0 && p.score <= 99 && typeof p.percentage === 'number' && p.percentage >= 0 && p.percentage <= 100 && typeof p.rank === 'string' && p.rank.length <= 80 && typeof p.description === 'string' && p.description.length <= 180 ? { score: p.score, percentage: p.percentage, rank: p.rank, description: p.description } : null; }
 
 function getAdminApp() {
   if (getApps().length) return getApps()[0];
@@ -249,10 +251,11 @@ export default async function handler(req, res) {
           const card = data.kind === 'card' ? (shapeStoredCard(data.card) ?? shapeStoredNsfwCard(data.card)) : null;
           // Two Truths and a Lie: the answer is part of this only once the recipient's guess has been recorded.
           const game = data.kind === 'game' ? shapeStoredGame(data.game, uid, data.senderId) : null;
+          const purity = data.kind === 'purity' ? parsePurity(data.purity) : null;
           return {
             id: snap.id,
             senderId: data.senderId,
-            text: card ? (card.deck === 'nsfw' ? NSFW_CARD_TEXT : card.question) : game ? GAME_TEXT : testInvite ? testInviteText(testById(testInvite.id)) : data.text,
+            text: card ? (card.deck === 'nsfw' ? NSFW_CARD_TEXT : card.question) : game ? GAME_TEXT : testInvite ? testInviteText(testById(testInvite.id)) : purity ? PURITY_TEXT : data.text,
             // A timed photo: its timer and state only, never where the image is kept.
             ...(data.kind === 'photo' ? { kind: 'photo', photo: photos.get(snap.id) ?? { durationSec: data.durationSec, status: 'expired', mine: data.senderId === uid } } : {}),
             // A GIF: only the approved GIPHY addresses saved with it. A record that fails the check is shown as plain text.
@@ -262,6 +265,7 @@ export default async function handler(req, res) {
             ...(card ? { kind: 'card', card: { id: card.id, category: card.category, ...(card.deck ? { deck: card.deck } : {}) } } : {}),
             ...(testInvite ? { kind: 'test', test: testInvite } : {}),
             ...(game ? { kind: 'game', game } : {}),
+            ...(purity ? { kind: 'purity', purity } : {}),
             createdAt: data.createdAt?.toDate?.().toISOString?.() || null,
             replyTo: data.replyTo && typeof data.replyTo === 'object' ? {
               messageId: data.replyTo.messageId,
@@ -505,10 +509,14 @@ export default async function handler(req, res) {
     if (action === 'send-message') {
       const pairId = req.body?.pairId;
       const kind = req.body?.kind;
-      if (kind !== undefined && kind !== 'text' && kind !== 'gif' && kind !== 'card' && kind !== 'game' && kind !== 'test' && kind !== 'sticker') return send(res, 400, { error: 'invalid_message' });
+      if (kind !== undefined && kind !== 'text' && kind !== 'gif' && kind !== 'card' && kind !== 'game' && kind !== 'test' && kind !== 'sticker' && kind !== 'purity') return send(res, 400, { error: 'invalid_message' });
       const isGif = kind === 'gif';
       const isCard = kind === 'card';
       const isGame = kind === 'game';
+      const isPurity = kind === 'purity';
+      const purity = isPurity ? parsePurity(req.body?.purity) : null;
+      if (isPurity && (!purity || ['text', 'cardId', 'gifId', 'gif', 'game', 'testId'].some(field => req.body[field] !== undefined))) return send(res, 400, { error: 'invalid_purity' });
+      if (!isPurity && req.body?.purity !== undefined) return send(res, 400, { error: 'invalid_message' });
       // A Test Invitation is sent by its test's id alone; the words come from the server's catalog and nothing else is accepted.
       const isTest = kind === 'test';
       const testItem = isTest ? testById(req.body?.testId) : null;
@@ -545,7 +553,7 @@ export default async function handler(req, res) {
         return send(res, 400, { error: 'invalid_sticker' });
       }
       if (!isSticker && req.body?.stickerId !== undefined) return send(res, 400, { error: 'invalid_message' });
-      const text = isSticker ? STICKER_TEXT : isTest ? testInviteText(testItem) : isGif ? GIF_TEXT : isCard ? (cardDeck === 'nsfw' ? NSFW_CARD_TEXT : card.question) : isGame ? GAME_TEXT : typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+      const text = isSticker ? STICKER_TEXT : isTest ? testInviteText(testItem) : isGif ? GIF_TEXT : isCard ? (cardDeck === 'nsfw' ? NSFW_CARD_TEXT : card.question) : isGame ? GAME_TEXT : isPurity ? PURITY_TEXT : typeof req.body?.text === 'string' ? req.body.text.trim() : '';
       const replyToInput = req.body?.replyTo;
       // The app picks the message id up front, so a retry after a dropped connection can't create a second copy.
       const requestedId = req.body?.messageId;
@@ -600,7 +608,7 @@ export default async function handler(req, res) {
         // The message and the recipient's unread counter commit together. A retried send fails on create(), so the
         // whole batch is rejected and the counter is never incremented twice for one message.
         const batch = db.batch();
-        batch.create(messageRef, { senderId: uid, text, ...(gif ? { kind: 'gif', gif } : {}), ...(isCard ? { kind: 'card', card: { id: card.id } } : {}), ...(isSticker ? { kind: 'sticker', sticker: { id: stickerItem.id, packId: stickerItem.packId } } : {}), ...(isTest ? { kind: 'test', test: { id: testItem.id } } : {}), ...(isGame ? { kind: 'game', game: { statements: challenge.statements, intro: challenge.intro, status: 'open' } } : {}), ...(replyTo ? { replyTo } : {}), createdAt: stamp, updatedAt: stamp });
+        batch.create(messageRef, { senderId: uid, text, ...(gif ? { kind: 'gif', gif } : {}), ...(isCard ? { kind: 'card', card: { id: card.id } } : {}), ...(isSticker ? { kind: 'sticker', sticker: { id: stickerItem.id, packId: stickerItem.packId } } : {}), ...(isTest ? { kind: 'test', test: { id: testItem.id } } : {}), ...(isGame ? { kind: 'game', game: { statements: challenge.statements, intro: challenge.intro, status: 'open' } } : {}), ...(isPurity ? { kind: 'purity', purity } : {}), ...(replyTo ? { replyTo } : {}), createdAt: stamp, updatedAt: stamp });
         // The answer goes in its own document, which no client can read, in the same commit as the card.
         if (isGame) batch.create(pairRef.collection('gameSecrets').doc(messageRef.id), { senderId: uid, lie: challenge.lie, createdAt: stamp });
         // The recipient's unread counter, and the latest-message line for both people's inbox rows, in the same write.
@@ -612,7 +620,7 @@ export default async function handler(req, res) {
         // ALREADY_EXISTS: this exact send already went through (a retry). Answer with what was stored, never a copy.
         if (error?.code !== 6) throw error;
         const stored = (await messageRef.get()).data();
-        if (stored?.senderId !== uid || (isGif && stored.kind !== 'gif') || (isCard && (stored.kind !== 'card' || stored.card?.id !== card.id)) || (isGame && stored.kind !== 'game') || (isSticker && (stored.kind !== 'sticker' || stored.sticker?.id !== stickerItem.id)) || (isTest && (stored.kind !== 'test' || stored.test?.id !== testItem.id))) return send(res, 409, { error: 'invalid_message' });
+        if (stored?.senderId !== uid || (isGif && stored.kind !== 'gif') || (isCard && (stored.kind !== 'card' || stored.card?.id !== card.id)) || (isGame && stored.kind !== 'game') || (isSticker && (stored.kind !== 'sticker' || stored.sticker?.id !== stickerItem.id)) || (isTest && (stored.kind !== 'test' || stored.test?.id !== testItem.id)) || (isPurity && (stored.kind !== 'purity' || !parsePurity(stored.purity)))) return send(res, 409, { error: 'invalid_message' });
         return send(res, 200, {
           id: messageRef.id,
           senderId: uid,
@@ -622,6 +630,7 @@ export default async function handler(req, res) {
           ...(isSticker ? { kind: 'sticker', sticker: { id: stickerItem.id, packId: stickerItem.packId } } : {}),
           ...(isTest ? { kind: 'test', test: { id: testItem.id } } : {}),
           ...(isGame ? { kind: 'game', game: shapeStoredGame(stored.game, uid, uid) } : {}),
+          ...(isPurity ? { kind: 'purity', purity: parsePurity(stored.purity) } : {}),
           replyTo: replyBody(stored),
           reactions: [],
           createdAt: stored.createdAt?.toDate?.().toISOString?.() || new Date().toISOString(),
@@ -636,6 +645,7 @@ export default async function handler(req, res) {
         ...(isSticker ? { kind: 'sticker', sticker: { id: stickerItem.id, packId: stickerItem.packId } } : {}),
         ...(isTest ? { kind: 'test', test: { id: testItem.id } } : {}),
         ...(isGame ? { kind: 'game', game: shapeStoredGame({ statements: challenge.statements, intro: challenge.intro, status: 'open' }, uid, uid) } : {}),
+        ...(isPurity ? { kind: 'purity', purity } : {}),
         replyTo: replyTo ? { ...replyTo, senderId: replyTo.sender === 'self' ? uid : otherUid } : null,
         reactions: [],
         createdAt: new Date().toISOString(),

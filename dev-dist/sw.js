@@ -81,11 +81,12 @@ define(['./workbox-7e5eb42b'], (function (workbox) { 'use strict';
     "revision": "3ca0b8505b4bec776b69afdba2768812"
   }, {
     "url": "index.html",
-    "revision": "0.a6ainkfnbag"
+    "revision": "0.e4rj2vv9dts"
   }], {});
   workbox.cleanupOutdatedCaches();
   workbox.registerRoute(new workbox.NavigationRoute(workbox.createHandlerBoundToURL("index.html"), {
-    allowlist: [/^\/$/]
+    allowlist: [/^\/$/],
+    denylist: [/^\/__\//, /^\/api\//, /^\/(anonymous-wlw-chat|sapphic-community-philippines|wlw-dating-philippines|wlw-sapphic-guide|robots\.txt|sitemap\.xml|404|google[0-9a-f]+)\/?(\.html)?$/]
   }));
 
 }));

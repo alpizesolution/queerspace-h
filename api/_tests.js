@@ -7,9 +7,11 @@
 
 export const TEST_CATALOG = [
   { id: 'bdsm-test', name: 'BDSM Test', description: 'Explore preferences and dynamics.' },
-  { id: 'rice-purity-test', name: 'Rice Purity Test', description: 'A personal experience questionnaire.' },
+  { id: 'sapphic-purity-test', name: 'Sapphic Purity Test', description: '99 questions tailored for sapphic experiences.' },
   { id: 'attachment-style-quiz', name: 'Attachment Style Quiz', description: 'Explore attachment patterns.' },
 ];
+
+TEST_CATALOG[1] = { id: 'sapphic-purity-test', name: 'Sapphic Purity Test', description: '99 questions tailored for sapphic experiences.' };
 
 const BY_ID = new Map(TEST_CATALOG.map(test => [test.id, test]));
 
