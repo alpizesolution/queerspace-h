@@ -3,6 +3,7 @@ import { ArrowLeft, ArrowUp, Info, CheckCircle2, MessageCircle, Plus, SatelliteD
 import { MemberAvatar, MemberName } from './ProfileNav.tsx';
 import { StardustButton } from './StardustButton.tsx';
 import { useStardust } from '../hooks/useStardust.ts';
+import { RESTRICTED_MESSAGE } from '../services/suspensionService.ts';
 import { ConfirmDialog, Sheet } from './Sheet.tsx';
 import { FloatingAddButton } from './FloatingAddButton.tsx';
 import { CommunityPost, CommunityReply, UserPreferences } from '../types.ts';
@@ -81,7 +82,7 @@ const Replies: React.FC<{
       setText('');
       setError(null);
     } else {
-      setError(result === 'too-fast' ? 'Slow down a little, then try again.' : "Couldn't send. Check your connection.");
+      setError(result === 'restricted' ? RESTRICTED_MESSAGE : result === 'too-fast' ? 'Slow down a little, then try again.' : "Couldn't send. Check your connection.");
     }
   };
 
@@ -309,7 +310,9 @@ export const CommunityFeedView: React.FC<CommunityFeedViewProps> = ({
     setPosting(false);
     if (result !== 'ok') {
       setPostError(
-        result === 'too-fast'
+        result === 'restricted'
+          ? RESTRICTED_MESSAGE
+          : result === 'too-fast'
           ? 'You can post every 30 seconds. Take a breath and try again.'
           : "Couldn't post. Check your connection and try again."
       );

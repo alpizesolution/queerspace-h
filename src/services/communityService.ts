@@ -19,6 +19,7 @@ import { auth, db, ensureAnonymousAuth, isFirebaseConfigured } from '../lib/fire
 import { CommunityPost, CommunityReply, UserPreferences } from '../types.ts';
 import { isValidAvatar } from '../utils/avatar.ts';
 import { checkAdmin } from './adminService.ts';
+import { isRestrictedNow } from './suspensionService.ts';
 import { postLoadFromError, type PostLoad } from '../utils/communityPostLink.ts';
 
 /**
@@ -192,11 +193,12 @@ export function subscribeToReplies(
   );
 }
 
-export type CommunityWriteResult = 'ok' | 'too-fast' | 'failed';
+export type CommunityWriteResult = 'ok' | 'too-fast' | 'restricted' | 'failed';
 
-function resultFromError(err: unknown, label: string): CommunityWriteResult {
+async function resultFromError(err: unknown, label: string): Promise<CommunityWriteResult> {
   console.warn(`[Community] Could not ${label}:`, err);
-  return (err as FirestoreError)?.code === 'permission-denied' ? 'too-fast' : 'failed';
+  if ((err as FirestoreError)?.code !== 'permission-denied') return 'failed';
+  return (await isRestrictedNow()) ? 'restricted' : 'too-fast';
 }
 
 export async function createCommunityPost(
@@ -222,7 +224,7 @@ export async function createCommunityPost(
     await batch.commit();
     return 'ok';
   } catch (err) {
-    return resultFromError(err, 'post');
+    return await resultFromError(err, 'post');
   }
 }
 
@@ -246,7 +248,7 @@ export async function replyToCommunityPost(
     await batch.commit();
     return 'ok';
   } catch (err) {
-    return resultFromError(err, 'reply');
+    return await resultFromError(err, 'reply');
   }
 }
 

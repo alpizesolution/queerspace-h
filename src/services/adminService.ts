@@ -22,8 +22,8 @@ import {
   Timestamp,
   updateDoc,
   where,
-  writeBatch,
 } from 'firebase/firestore';
+import { removeEchoForModeration } from './moderationService.ts';
 import { auth, db } from '../lib/firebase.ts';
 import type { ReportStatus, SuggestionStatus } from './adminInboxService.ts';
 import { isFreshQueueEntry } from './liveMatchService.ts';
@@ -314,10 +314,10 @@ export async function restoreUnsaid(id: string): Promise<void> {
   await updateDoc(doc(db, 'unsaid', id), { flags: 0 });
 }
 
+/**
+ * Removes an Echo. Goes through the moderation API, which records the author privately in the audit log first, so
+ * removing an Echo never costs a moderator the ability to act on its author later (and never bans anyone).
+ */
 export async function removeUnsaid(id: string): Promise<void> {
-  if (!db) return;
-  const batch = writeBatch(db);
-  batch.delete(doc(db, 'unsaid', id));
-  batch.delete(doc(db, 'unsaid_owners', id));
-  await batch.commit();
+  await removeEchoForModeration(id);
 }

@@ -1,13 +1,15 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Ban, Check, Eye, RotateCcw, Trash2, X } from 'lucide-react';
-import { deleteInboxItem, loadDisplayName, setInboxStatus } from '../services/adminService.ts';
+import { deleteInboxItem, loadDisplayName, removeUnsaid, setInboxStatus } from '../services/adminService.ts';
 import type { AdminReport, AdminSuggestion, ReportStatus, SuggestionStatus } from '../services/adminInboxService.ts';
-import { liftSuspension, loadSuspensions, suspendUser, type Suspension } from '../services/suspensionService.ts';
+import { loadSuspensions, type Suspension } from '../services/suspensionService.ts';
 import { needsCrisisSupport } from '../services/unsaidService.ts';
 import { grantAgeReviewClearance } from '../services/ageReviewService.ts';
 import { getReviewStates, type ReviewState } from '../services/birthdayCorrectionService.ts';
 import { isAgeReview } from '../utils/ageReview.ts';
 import { AgeReviewHelp, AgeReviewTag } from './AgeReviewMarks.tsx';
+import { BanMemberModal, type ModerationOutcome, type ModerationTarget } from './BanMemberModal.tsx';
+import type { BanSource } from '../services/moderationService.ts';
 
 export interface PageConfirm {
   title: string;
@@ -245,6 +247,18 @@ export function isUrgentReport(r: AdminReport, reportsAboutTarget: number): bool
   return needsCrisisSupport(r.reason);
 }
 
+/** A report filed from the Echoes wall: the target is the Echo's id, never a member. */
+export const isEchoReport = (r: AdminReport): boolean => r.targetType === 'post' && r.reason.startsWith('Unsaid:');
+
+/** What the ban modal is open for. */
+export interface BanModalState {
+  mode: 'ban' | 'unban';
+  target: ModerationTarget;
+  source: BanSource;
+  reportId?: string;
+  reportCount?: number;
+}
+
 function describeTarget(r: AdminReport, names: Record<string, string | null>): string {
   if (r.reason.startsWith('Unsaid reply:')) return 'Echo reply';
   if (r.reason.startsWith('Unsaid:')) return 'Unsaid post';
@@ -266,6 +280,8 @@ export const ReportsPage: React.FC<PageProps<AdminReport> & { onOpenSupport: (ui
   const [filter, setFilter] = useState<ReportStatus>('open');
   const [names, setNames] = useState<Record<string, string | null>>({});
   const [suspensions, setSuspensions] = useState<Record<string, Suspension>>({});
+  const [banModal, setBanModal] = useState<BanModalState | null>(null);
+  const [banNotice, setBanNotice] = useState<string | null>(null);
   // What the server holds about each age-review member (undefined while loading, null when it could not be read).
   const [reviews, setReviews] = useState<Record<string, ReviewState | null>>({});
   const { run, notice } = useActionError();
@@ -281,6 +297,13 @@ export const ReportsPage: React.FC<PageProps<AdminReport> & { onOpenSupport: (ui
     const out: Record<string, number> = {};
     items?.forEach((r) => {
       if (r.targetType === 'user') out[r.targetId] = (out[r.targetId] ?? 0) + 1;
+    });
+    return out;
+  }, [items]);
+  const echoReportCounts = useMemo(() => {
+    const out: Record<string, number> = {};
+    items?.forEach((r) => {
+      if (isEchoReport(r)) out[r.targetId] = (out[r.targetId] ?? 0) + 1;
     });
     return out;
   }, [items]);
@@ -307,31 +330,20 @@ export const ReportsPage: React.FC<PageProps<AdminReport> & { onOpenSupport: (ui
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visible.map((r) => r.id).join()]);
 
-  const confirmSuspend = (r: AdminReport) =>
-    onConfirm({
-      title: `Suspend ${names[r.targetId] ? `“${names[r.targetId]}”` : 'this user'}?`,
-      message: 'They can still read and message support, but can’t match, chat or post until you lift it.',
-      confirmLabel: 'Suspend',
-      run: async () => {
-        await suspendUser(r.targetId, r.reason, r.id);
-        setSuspensions((prev) => ({ ...prev, [r.targetId]: { uid: r.targetId, source: 'admin', reason: r.reason, createdAt: Date.now() } }));
-      },
-    });
+  const openBan = (r: AdminReport, mode: 'ban' | 'unban') => {
+    setBanNotice(null);
+    setBanModal(
+      isEchoReport(r)
+        ? { mode, target: { echoId: r.targetId }, source: 'echo_report', reportId: r.id, reportCount: echoReportCounts[r.targetId] ?? 1 }
+        : { mode, target: { uid: r.targetId }, source: 'user_report', reportId: r.id, reportCount: reportCounts[r.targetId] ?? 1 }
+    );
+  };
 
-  const confirmLift = (r: AdminReport) =>
-    onConfirm({
-      title: 'Lift this suspension?',
-      message: 'They can match, chat and post again right away.',
-      confirmLabel: 'Lift suspension',
-      run: async () => {
-        await liftSuspension(r.targetId);
-        setSuspensions((prev) => {
-          const next = { ...prev };
-          delete next[r.targetId];
-          return next;
-        });
-      },
-    });
+  const onBanDone = (outcome: ModerationOutcome) => {
+    setBanModal(null);
+    setBanNotice(outcome.message);
+    loadSuspensions().then(setSuspensions).catch(() => {});
+  };
 
   const confirmAllowRetry = (r: AdminReport) =>
     onConfirm({
@@ -359,6 +371,11 @@ export const ReportsPage: React.FC<PageProps<AdminReport> & { onOpenSupport: (ui
       <p className="text-[length:calc(13px_*_var(--fs,1))] text-muted mb-4">Flagged Unsaid posts can be restored or removed under Moderation.</p>
       {liveError && <LiveNotice onRetry={onRetryLive} />}
       {notice}
+      {banNotice && (
+        <p role="status" className="mb-3 text-[length:calc(13px_*_var(--fs,1))] text-berry">
+          {banNotice}
+        </p>
+      )}
       <FilterChips label="Report status" options={REPORT_FILTERS} value={filter} counts={counts} onChange={setFilter} />
       {!items ? (
         <Skeleton />
@@ -381,10 +398,12 @@ export const ReportsPage: React.FC<PageProps<AdminReport> & { onOpenSupport: (ui
                   <span className="tag !text-danger">{describeTarget(r, names)}</span>
                   {r.status !== 'open' && <span className="tag !text-lavender">{REPORT_LABEL[r.status]}</span>}
                   {suspensions[r.targetId] && (
-                    <span className="tag !text-danger !bg-danger/10">Suspended{suspensions[r.targetId].source === 'auto-underage' ? ' · auto' : ''}</span>
+                    <span className="tag !text-danger !bg-danger/10">Banned{suspensions[r.targetId].source === 'auto-underage' ? ' · auto' : ''}</span>
                   )}
-                  {(reportCounts[r.targetId] ?? 0) > 1 && (
-                    <span className="text-[length:calc(12px_*_var(--fs,1))] font-medium text-danger">{reportCounts[r.targetId]} reports</span>
+                  {((isEchoReport(r) ? echoReportCounts : reportCounts)[r.targetId] ?? 0) > 1 && (
+                    <span className="text-[length:calc(12px_*_var(--fs,1))] font-medium text-danger">
+                      {(isEchoReport(r) ? echoReportCounts : reportCounts)[r.targetId]} reports
+                    </span>
                   )}
                   <span className="text-[length:calc(12px_*_var(--fs,1))] text-subtle" title={absolute(r.createdAt)}>
                     {formatAgo(r.createdAt)} · {absolute(r.createdAt)}
@@ -419,14 +438,37 @@ export const ReportsPage: React.FC<PageProps<AdminReport> & { onOpenSupport: (ui
                   {r.targetType === 'user' &&
                     r.targetId &&
                     (suspensions[r.targetId] ? (
-                      <button onClick={() => confirmLift(r)} className="btn btn-secondary btn-sm">
-                        <RotateCcw className="w-4 h-4" /> Lift suspension
+                      <button onClick={() => openBan(r, 'unban')} className="btn btn-secondary btn-sm">
+                        <RotateCcw className="w-4 h-4" /> Unban Member
                       </button>
                     ) : (
-                      <button onClick={() => confirmSuspend(r)} className="btn btn-secondary btn-sm !text-danger">
-                        <Ban className="w-4 h-4" /> Suspend
+                      <button onClick={() => openBan(r, 'ban')} className="btn btn-secondary btn-sm !text-danger">
+                        <Ban className="w-4 h-4" /> Ban Member
                       </button>
                     ))}
+                  {isEchoReport(r) && r.targetId && (
+                    <div className="flex flex-wrap gap-2 w-full sm:w-auto sm:pl-2 sm:ml-1 sm:border-l sm:border-line" role="group" aria-label="Moderate this Echo">
+                      <button
+                        onClick={() =>
+                          onConfirm({
+                            title: 'Remove this Echo?',
+                            message: 'It disappears for everyone right away. Its author is not banned.',
+                            confirmLabel: 'Remove Echo',
+                            run: async () => {
+                              await removeUnsaid(r.targetId);
+                              setBanNotice('Echo removed. Its author was not banned.');
+                            },
+                          })
+                        }
+                        className="btn btn-secondary btn-sm"
+                      >
+                        <Trash2 className="w-4 h-4" /> Remove Echo
+                      </button>
+                      <button onClick={() => openBan(r, 'ban')} className="btn btn-secondary btn-sm !text-danger !border-danger/40">
+                        <Ban className="w-4 h-4" /> Ban Member
+                      </button>
+                    </div>
+                  )}
                   <button
                     onClick={() =>
                       onConfirm({
@@ -447,6 +489,7 @@ export const ReportsPage: React.FC<PageProps<AdminReport> & { onOpenSupport: (ui
           })}
         </ul>
       )}
+      {banModal && <BanMemberModal {...banModal} onClose={() => setBanModal(null)} onDone={onBanDone} />}
     </div>
   );
 };
