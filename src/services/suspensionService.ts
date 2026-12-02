@@ -1,12 +1,15 @@
-import { collection, deleteDoc, doc, getDoc, getDocs, limit, query, serverTimestamp, setDoc, Timestamp } from 'firebase/firestore';
+import { collection, doc, getDoc, getDocs, limit, query, serverTimestamp, setDoc, Timestamp } from 'firebase/firestore';
 import { auth, db, ensureAnonymousAuth } from '../lib/firebase.ts';
 
 /**
  * suspensions/{uid} pauses an account: the rules stop it from matching, chatting and posting
  * publicly, while it can still read and message support (firestore.rules section 8).
  * Underage reports from a real chat partner create one automatically; admins add and lift
- * them from the Inbox.
+ * them from the Inbox through the moderation API (see moderationService.ts), which also keeps the audit log.
  */
+
+/** Shown when a restricted member tries to post, reply or react. Never includes a moderator's note. */
+export const RESTRICTED_MESSAGE = 'Your QueerSpace account has been restricted from participating in the community.';
 
 /** The report reason that pauses the reported partner right away. */
 export const UNDERAGE_REPORT_REASON = 'Underage participant (violating 18+ policy)';
@@ -43,6 +46,14 @@ export async function getMySuspension(): Promise<Suspension | null> {
   }
 }
 
+/**
+ * After a write is refused by the rules, tells a restriction apart from slow mode. Reads the live suspension, so a
+ * session that was open before the ban sees it on its next attempt.
+ */
+export async function isRestrictedNow(): Promise<boolean> {
+  return Boolean(await getMySuspension());
+}
+
 /** Pauses a chat partner reported as underage, until an admin reviews the report. */
 export async function autoSuspendPartner(partnerId: string, convId: string): Promise<boolean> {
   const me = auth?.currentUser;
@@ -69,19 +80,4 @@ export async function loadSuspensions(): Promise<Record<string, Suspension>> {
   if (!db) return {};
   const snap = await getDocs(query(collection(db, 'suspensions'), limit(500)));
   return Object.fromEntries(snap.docs.map((d) => [d.id, toSuspension(d.id, d.data())]));
-}
-
-export async function suspendUser(uid: string, reason: string, reportId?: string): Promise<void> {
-  if (!db) return;
-  await setDoc(doc(db, 'suspensions', uid), {
-    source: 'admin',
-    reason: reason.slice(0, 300) || 'Suspended by the team',
-    createdAt: serverTimestamp(),
-    ...(reportId ? { reportId } : {}),
-  });
-}
-
-export async function liftSuspension(uid: string): Promise<void> {
-  if (!db) return;
-  await deleteDoc(doc(db, 'suspensions', uid));
 }
