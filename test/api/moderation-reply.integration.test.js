@@ -256,24 +256,49 @@ test('RPL-10: an admin removal keeps only what moderation needs: the owner recor
   assert.equal((await db.collection('moderation_log').get()).size, 1);
 });
 
-test('RPL-11: the backfill gives existing live replies a pointer, writes nothing in a dry run, and never invents or touches an owner', { skip }, async () => {
+test('RPL-11: the backfill only creates missing pointers from existing owner records: dry run writes nothing, nothing else is touched, and it is idempotent', { skip }, async () => {
   const { db } = await load();
   const { backfillMyReplies } = await import('../../scripts/backfill-my-replies.mjs');
   await seedReply(db, { postId: 'echo-bf-0001', replyId: 'reply-bf-0001', echoAuthor: 'echo-author-1', replyAuthor: 'reply-author-1' });
   await db.doc('unsaid_my_replies/reply-bf-0001').delete();
-  // An owner whose reply is gone (no pointer is made), and a malformed one.
-  await db.doc('unsaid_reply_owners/reply-bf-gone1').set({ authorId: 'reply-author-2', postId: 'echo-bf-0001' });
+  // A second live reply that already has its pointer, and one whose pointer disagrees with the owner (never overwritten).
+  await seedReply(db, { postId: 'echo-bf-0002', replyId: 'reply-bf-0002', echoAuthor: 'echo-author-2', replyAuthor: 'reply-author-2' });
+  await seedReply(db, { postId: 'echo-bf-0003', replyId: 'reply-bf-0003', echoAuthor: 'echo-author-3', replyAuthor: 'reply-author-3' });
+  await db.doc('unsaid_my_replies/reply-bf-0003').set({ authorId: 'someone-else-9', postId: 'echo-bf-0003' });
+  // Orphans: an owner whose reply is gone, a reply whose Echo is gone, and a malformed owner.
+  await db.doc('unsaid_reply_owners/reply-bf-gone1').set({ authorId: 'reply-author-4', postId: 'echo-bf-0001' });
+  await db.doc('unsaid/echo-bf-gone2/replies/reply-bf-orph2').set({ text: 'under a removed Echo', createdAt: new Date() });
+  await db.doc('unsaid_reply_owners/reply-bf-orph2').set({ authorId: 'reply-author-5', postId: 'echo-bf-gone2' });
   await db.doc('unsaid_reply_owners/reply-bf-bad01').set({ authorId: 5, postId: 'echo-bf-0001' });
 
+  const snapshot = async () => {
+    const out = {};
+    for (const c of ['unsaid_reply_owners', 'unsaid', 'reports', 'moderation_log', 'moderation_evidence', 'suspensions']) {
+      out[c] = JSON.stringify((await db.collection(c).orderBy('__name__').get()).docs.map((d) => [d.id, d.data()]));
+    }
+    out.replies = JSON.stringify((await db.collectionGroup('replies').get()).docs.map((d) => [d.ref.path, d.data()]));
+    return out;
+  };
+  const before = await snapshot();
+  const pointersBefore = (await db.collection('unsaid_my_replies').get()).size;
+
   const dry = await backfillMyReplies(db, { apply: false });
-  assert.deepEqual([dry.wouldCreate, dry.created, dry.replyGone, dry.skippedMalformed], [1, 0, 1, 1]);
-  assert.equal((await db.doc('unsaid_my_replies/reply-bf-0001').get()).exists, false, 'a dry run writes nothing');
+  assert.deepEqual(
+    [dry.owners, dry.wouldCreate, dry.created, dry.alreadyHavePointer, dry.pointerDisagrees, dry.replyGone, dry.parentGone, dry.skippedMalformed],
+    [6, 1, 0, 2, 1, 1, 1, 1]
+  );
+  assert.equal((await db.collection('unsaid_my_replies').get()).size, pointersBefore, 'a dry run writes nothing');
 
   const applied = await backfillMyReplies(db, { apply: true });
   assert.equal(applied.created, 1);
   assert.deepEqual((await db.doc('unsaid_my_replies/reply-bf-0001').get()).data(), { authorId: 'reply-author-1', postId: 'echo-bf-0001' });
-  assert.equal((await db.doc('unsaid_my_replies/reply-bf-gone1').get()).exists, false);
-  assert.equal((await db.doc('unsaid_reply_owners/reply-bf-gone1').get()).exists, true, 'owner records are never touched');
+  assert.equal((await db.doc('unsaid_my_replies/reply-bf-0003').get()).data().authorId, 'someone-else-9', 'a disagreeing pointer is never overwritten');
+  for (const id of ['reply-bf-gone1', 'reply-bf-orph2', 'reply-bf-bad01']) {
+    assert.equal((await db.doc(`unsaid_my_replies/${id}`).get()).exists, false, 'no pointer for an orphaned or malformed owner');
+  }
+  // Owner records, replies, Echoes, reports, moderation records and suspensions are byte-for-byte unchanged.
+  assert.deepEqual(await snapshot(), before);
   const again = await backfillMyReplies(db, { apply: true });
-  assert.deepEqual([again.created, again.alreadyHavePointer], [0, 1], 'running it twice changes nothing');
+  assert.deepEqual([again.created, again.wouldCreate], [0, 0], 'running it again changes nothing');
+  assert.deepEqual(await snapshot(), before);
 });
