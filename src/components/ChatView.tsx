@@ -19,10 +19,14 @@ import {
   UserRound,
 } from 'lucide-react';
 import { SwipeToReply } from './SwipeToReply.tsx';
+import { ReplyQuote } from './ReplyQuote.tsx';
 import { MatchCelebration } from './MatchCelebration.tsx';
 import { auth } from '../lib/firebase.ts';
 import { ConfirmDialog, Sheet } from './Sheet.tsx';
 import { useVisualViewport } from '../hooks/useVisualViewportHeight.ts';
+import { useComposerFocus } from '../hooks/useComposerFocus.ts';
+import { ComfortCardBubble, ComfortCardPicker, ComfortCardsIcon } from './ComfortCards.tsx';
+import type { ComfortCard } from '../utils/comfortCards.ts';
 import { ChatMessage, PartnerProfile, PartnerStatus, UserPreferences } from '../types.ts';
 import { ICEBREAKER_PROMPTS } from '../utils/mock-partners.ts';
 import { INTENTION_LABELS, formatChatTime, sanitizeMessageText } from '../utils/matching-logic.ts';
@@ -30,6 +34,8 @@ import { soundEffects } from '../utils/sound.ts';
 import { createTypingSender, createTypingWatcher, TypingSender } from '../utils/typing-indicator.ts';
 import { QUICK_REACTIONS } from '../utils/reactions.ts';
 import { usePartnerAge } from '../hooks/usePartnerAge.ts';
+import { useMemberVibe } from '../hooks/useMemberVibe.ts';
+import { VibeChip } from './CurrentVibe.tsx';
 import { chatEventManager } from '../utils/chat-events.ts';
 import {
   startOrCreateConversation,
@@ -85,6 +91,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [showPartnerProfile, setShowPartnerProfile] = useState(false);
   // Shown only while the partner has "Show my age" on; follows their switch live.
   const partnerAge = usePartnerAge(partner.id, conversationId);
+  // Their Current Vibe, only if the server says this member may see it (their own setting, blocks, expiry).
+  const partnerVibe = useMemberVibe(partner.id);
   const [showLeaveConfirm, setShowLeaveConfirm] = useState(false);
   const [showSkipConfirm, setShowSkipConfirm] = useState(false);
   const [reportReason, setReportReason] = useState('Harassment or disrespectful behavior');
@@ -126,6 +134,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [isCloudActive, setIsCloudActive] = useState<boolean>(false);
   const [isSending, setIsSending] = useState<boolean>(false);
   const [partnerLeft, setPartnerLeft] = useState(false);
+  const [cardsOpen, setCardsOpen] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -283,6 +292,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
     if (stickToBottomRef.current) scrollToBottom(false);
   }, [viewportHeight, scrollToBottom]);
 
+  // Swiping a message to reply: focus the composer, and keep the latest message and the composer in view once the "Replying to"
+  // bar has taken its room. If the browser refuses to raise the keyboard, the bar becomes a one-tap "Tap to type".
+  const composerFocus = useComposerFocus(inputRef, {
+    coarsePointer,
+    afterFocus: () => {
+      if (stickToBottomRef.current) scrollToBottom(false);
+      inputRef.current?.scrollIntoView?.({ block: 'nearest' });
+    },
+  });
+
   const handleSendMessage = async (textToSend?: string) => {
     // The ref closes the gap before isSending re-renders (double tap, or Enter plus a tap).
     if (isSending || sendingRef.current) return;
@@ -352,6 +371,41 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   };
 
+  /** Sends a Comfort Card: the same path as a message (sound, reply quote, typing stamp), by the card's id. */
+  const handleSendCard = async (card: ComfortCard) => {
+    if (isSending || sendingRef.current) return;
+    if (!(isCloudActive && cloudConvId) || partnerLeft) {
+      setCardsOpen(false);
+      setInputError(partnerLeft ? `${partner.displayName} has left the chat.` : 'Still connecting…');
+      setTimeout(() => setInputError(null), 3500);
+      return;
+    }
+    sendingRef.current = true;
+    setIsSending(true);
+    setCardsOpen(false);
+    try {
+      if (!isSoundMuted) soundEffects.playMessageSent();
+      const quoted = replyingTo;
+      setReplyingTo(null);
+      const wasTyping = typingSenderRef.current?.isActive() ?? false;
+      typingSenderRef.current?.reset();
+      const res = await sendCloudMessage(
+        cloudConvId,
+        card.question,
+        quoted ? { id: quoted.id, text: quoted.text, senderId: quoted.sender === 'user' ? auth?.currentUser?.uid ?? '' : partner.id } : undefined,
+        wasTyping,
+        card.id
+      );
+      if (!res.success) {
+        setInputError(res.error || 'Cloud send failed.');
+        setTimeout(() => setInputError(null), 3500);
+      }
+    } finally {
+      sendingRef.current = false;
+      setIsSending(false);
+    }
+  };
+
   const handleToggleReaction = (messageId: string, emoji: string) => {
     setMessages((prev) =>
       prev.map((msg) => {
@@ -391,7 +445,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const startReply = (msg: ChatMessage) => {
     setReplyingTo(msg);
     setActiveMessageId(null);
-    inputRef.current?.focus();
+    composerFocus.requestFocus();
   };
 
   const jumpToMessage = (id: string) => {
@@ -451,7 +505,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
           <AnimalAvatar avatar={partner.avatar} seed={partner.id} className="w-10 h-10" />
 
           <div className="min-w-0 flex-1 pl-2">
-            <h1 className="text-[length:calc(15px_*_var(--fs,1))] font-semibold text-fg truncate">{partner.displayName}</h1>
+            <div className="flex min-w-0 items-center gap-1.5">
+              <h1 className="min-w-0 text-[length:calc(15px_*_var(--fs,1))] font-semibold text-fg truncate">{partner.displayName}</h1>
+              {partnerVibe && <VibeChip vibe={partnerVibe} className="shrink-0" />}
+            </div>
             <p className="text-[length:calc(12px_*_var(--fs,1))] text-muted truncate" aria-live="polite">
               <span className={`inline-block w-1.5 h-1.5 rounded-full mr-1.5 align-middle ${partnerLeft ? 'bg-subtle' : 'bg-emerald-400'}`} />
               {partner.pronouns}{partnerAge ? ` · ${partnerAge}` : ''} · {partnerLeft ? 'Left the chat' : isCloudActive ? 'Online' : 'Connecting…'}
@@ -470,8 +527,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
           <button
             onClick={() => setShowSkipConfirm(true)}
             className="icon-btn"
-            aria-label="Skip to next match"
-            title="Next match"
+            aria-label="Skip to the next star"
+            title="Next star"
           >
             <SkipForward className="w-5 h-5" />
           </button>
@@ -626,21 +683,22 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     }`}
                   >
                     {msg.replyTo && (
-                      <button
-                        type="button"
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onPointerUp={(e) => e.stopPropagation()}
+                      <ReplyQuote
+                        tone={isUser ? 'plum' : 'raised'}
+                        author={msg.replyTo.sender === 'user' ? 'You' : partner.displayName}
+                        text={msg.replyTo.text}
                         onClick={() => jumpToMessage(msg.replyTo!.id)}
-                        className="block w-full text-left mb-1.5 -mx-1 px-2.5 py-1.5 rounded-xl bg-black/20 border-l-2 border-berry cursor-pointer"
-                        aria-label={`Replying to: ${msg.replyTo.text}`}
-                      >
-                        <span className="block text-[length:calc(12px_*_var(--fs,1))] font-semibold text-berry">
-                          {msg.replyTo.sender === 'user' ? 'You' : partner.displayName}
-                        </span>
-                        <span className="block text-[length:calc(13px_*_var(--fs,1))] text-fg/75 line-clamp-2 [overflow-wrap:anywhere]">{msg.replyTo.text}</span>
-                      </button>
+                      />
                     )}
-                    <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{msg.text}</p>
+                    {msg.card ? (
+                      <ComfortCardBubble
+                        card={{ category: msg.card.category as ComfortCard['category'], question: msg.text }}
+                        canAnswer={!partnerLeft}
+                        onAnswer={() => startReply(msg)}
+                      />
+                    ) : (
+                      <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{msg.text}</p>
+                    )}
                   </div>
                 </SwipeToReply>
 
@@ -728,7 +786,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
           <p className="text-[length:calc(14px_*_var(--fs,1))] text-muted mb-3">{partner.displayName} left the chat.</p>
           <div className="flex flex-col sm:flex-row gap-2 sm:justify-center">
             <button onClick={onNextMatch} className="btn btn-primary">
-              Find someone new
+              Find a new star
             </button>
             <button onClick={onLeaveChat} className="btn btn-ghost">
               Back to home
@@ -766,6 +824,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   Replying to {replyingTo.sender === 'user' ? 'yourself' : partner.displayName}
                 </p>
                 <p className="text-[length:calc(13px_*_var(--fs,1))] text-muted truncate">{replyingTo.text}</p>
+                {composerFocus.needsTap && (
+                  <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={composerFocus.tapToType} className="mt-0.5 text-[length:calc(12px_*_var(--fs,1))] font-semibold text-berry underline underline-offset-2">
+                    Tap to type your reply
+                  </button>
+                )}
               </div>
               <button
                 type="button"
@@ -806,6 +869,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
               <Smile className="w-[22px] h-[22px]" />
             </button>
 
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => setCardsOpen(true)}
+              className="icon-btn w-11 h-11 text-lavender"
+              aria-label="Comfort Cards"
+              title="Comfort Cards"
+              aria-haspopup="dialog"
+            >
+              <ComfortCardsIcon className="w-[22px] h-[22px]" />
+            </button>
+
             <textarea
               ref={inputRef}
               rows={1}
@@ -814,7 +889,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
               onChange={(e) => {
                 setInputText(e.target.value);
                 typingSenderRef.current?.input(e.target.value.trim().length > 0);
+                composerFocus.dismissHint();
               }}
+              onBlur={composerFocus.dismissHint}
               onKeyDown={handleKeyDown}
               placeholder="Message"
               aria-label={`Message ${partner.displayName}`}
@@ -860,6 +937,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
         </Sheet>
       )}
 
+      {cardsOpen && !partnerLeft && <ComfortCardPicker onSend={handleSendCard} onClose={() => setCardsOpen(false)} />}
+
       {celebrating && (
         <MatchCelebration
           me={{ avatar: userPrefs.avatar, seed: auth?.currentUser?.uid ?? userPrefs.displayName ?? 'me' }}
@@ -870,7 +949,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
       {showSkipConfirm && (
         <ConfirmDialog
-          title="Skip to someone new?"
+          title="Skip to a new star?"
           message={<>Your chat with {partner.displayName} will end and be cleared.</>}
           confirmLabel="Skip"
           onCancel={() => setShowSkipConfirm(false)}

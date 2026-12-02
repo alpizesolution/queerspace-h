@@ -38,7 +38,7 @@ test('banning always goes through the confirmation modal: reason, UID check, one
 });
 
 test('the browser never writes a ban: it only calls the admin-only moderation API', () => {
-  assert.match(service, /fetch\('\/api\/moderation'/);
+  assert.match(service, /fetch\('\/api\/admin-growth'/);
   assert.doesNotMatch(service, /firebase\/firestore/);
   assert.doesNotMatch(suspension, /suspendUser|liftSuspension|deleteDoc/);
   assert.doesNotMatch(inbox, /suspendUser|liftSuspension/);
@@ -66,7 +66,7 @@ test('every place a member can take part in the community checks for a restricti
   const room = section('match /public_room_messages/{messageId}', '4. COMMUNITY POSTS');
   // Each create / counter-bumping update in these collections must carry !isSuspended().
   const guarded = (text) => (text.match(/!isSuspended\(\)/g) || []).length;
-  assert.ok(guarded(unsaid) >= 4, 'Echo post, reaction counter, flag counter (its marker is written in the same atomic batch) and reaction marker');
-  assert.ok(guarded(community) >= 5, 'post, like, reply counter, like marker, reply');
+  assert.ok(guarded(unsaid) >= 5, 'Echo post, reaction counter, flag counter, Echo reply counter and reaction marker');
+  assert.ok(guarded(community) >= 3, 'post, reply counter and reply (likes are now Stardust, enforced in api/_stardust.js)');
   assert.ok(guarded(room) >= 3, 'message, reaction, reaction marker');
 });

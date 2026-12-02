@@ -1,7 +1,10 @@
 import React from 'react';
-import { Home, MessageCircle, Users, MessagesSquare, Feather, RadioTower } from 'lucide-react';
+import { Home, MessageCircle, Users, MessagesSquare, Feather, MapPinned } from 'lucide-react';
+import { formatUnread } from '../services/signalsInbox.ts';
 
-export type NavTarget = 'home' | 'setup' | 'public' | 'unsaid' | 'community' | 'signals';
+export type NavTarget = 'home' | 'setup' | 'public' | 'unsaid' | 'community' | 'atlas' | 'signals';
+
+/** Signals is not a tab: it is opened from the Inbox icon in the header, so it is a valid target but has no entry below. */
 
 /** Single source of truth for primary navigation (bottom tab bar on mobile, header tabs on desktop). */
 export const NAV_ITEMS: { id: NavTarget; label: string; icon: React.ElementType }[] = [
@@ -10,7 +13,7 @@ export const NAV_ITEMS: { id: NavTarget; label: string; icon: React.ElementType 
   { id: 'public', label: 'Galaxy', icon: Users },
   { id: 'unsaid', label: 'Echoes', icon: Feather },
   { id: 'community', label: 'Cosmos', icon: MessagesSquare },
-  { id: 'signals', label: 'Signals', icon: RadioTower },
+  { id: 'atlas', label: 'Atlas', icon: MapPinned },
 ];
 
 export const isNavActive = (id: NavTarget, currentView: string) =>
@@ -43,7 +46,7 @@ export const BottomNavigation: React.FC<Props> = ({ currentView, onNavigate, bad
             <span className="relative">
               <Icon className="w-[22px] h-[22px]" strokeWidth={active ? 2.25 : 1.75} />
               {(badges[id] ?? 0) > 0 && (
-                <span aria-label={`${badges[id]} pending`} className="absolute -right-2 -top-1.5 min-w-[16px] rounded-full bg-berry px-1 text-center text-[length:calc(10px_*_var(--fs,1))] font-bold leading-4 text-ink">{badges[id]! > 9 ? '9+' : badges[id]}</span>
+                <span aria-label={`${badges[id]} pending`} className="absolute -right-2 -top-1.5 min-w-[16px] rounded-full bg-berry px-1 text-center text-[length:calc(10px_*_var(--fs,1))] font-bold leading-4 text-ink">{formatUnread(badges[id])}</span>
               )}
             </span>
             <span className="max-w-full truncate px-0.5 text-[length:calc(11px_*_var(--fs,1))] font-medium leading-none">{label}</span>

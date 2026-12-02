@@ -80,7 +80,13 @@ test('API rejects unauthenticated requests and wrong methods', { skip }, async (
 test('private age range: validated, stored server-side only, rate limited', { skip }, async () => {
   const { match, db } = await load();
   const u = await newUser();
+  // Bad input is refused before anything else; only a member (an adult with a saved profile) can store a range.
   assert.equal((await call(match, { token: u.token, body: { action: 'prefs', ageMin: 30, ageMax: 20 } })).statusCode, 400);
+  assert.equal((await call(match, { token: u.token, body: { action: 'prefs', ageMin: 22, ageMax: 35 } })).statusCode, 403, 'no birthday and no profile: not a member');
+  await seedMember(db, u.uid, { profileComplete: false, queue: null });
+  assert.equal((await call(match, { token: u.token, body: { action: 'prefs', ageMin: 22, ageMax: 35 } })).statusCode, 403, 'an adult whose profile is not saved yet');
+  assert.equal((await db.doc(`matchPrefs/${u.uid}`).get()).exists, false, 'nothing was stored');
+  await seedMember(db, u.uid, { profileComplete: true, queue: null });
   assert.equal((await call(match, { token: u.token, body: { action: 'prefs', ageMin: 17, ageMax: 30 } })).statusCode, 400);
   const ok = await call(match, { token: u.token, body: { action: 'prefs', ageMin: 22, ageMax: 35 } });
   assert.equal(ok.statusCode, 200);
@@ -177,9 +183,12 @@ test('birthday corrections: request, under-18 restriction, admin review, audit w
   await seedMember(db, minor.uid, { years: 30, queue: null });
   await seedMember(db, fresh.uid, { noBirthday: true, queue: null });
   const request = (u, requestedBirthDate, reason = 'typo') => call(age, { token: u.token, body: { action: 'request-correction', requestedBirthDate, reason } });
-  const decide = (u, requestId, decision) => call(age, { token: u.token, body: { action: 'decide-correction', requestId, decision } });
+  const decide = (u, requestId, decision) => call(age, { token: u.token, body: { action: 'decide-correction', requestId, decision, reason: 'Could not confirm' } });
 
-  assert.equal((await request(fresh, iso(birth(30)))).statusCode, 409, 'no birthday yet: use the age gate');
+  // No birthday on record (a legacy member): the request goes to review as an initial birthday, never approved automatically.
+  const initial = await request(fresh, iso(birth(30)));
+  assert.equal(initial.statusCode, 201);
+  assert.equal((await db.doc(`users/${fresh.uid}/private/settings`).get()).data().birthDate, undefined);
   assert.equal((await request(member, 'not-a-date')).statusCode, 400);
 
   // Under 18: rejected, account restricted pending review, no birthday kept.

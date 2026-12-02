@@ -1,10 +1,14 @@
 import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { ReactableBubble } from './ReactionPicker.tsx';
-import { AnimalAvatar } from './AnimalAvatar.tsx';
+import { MemberAvatar, MemberName } from './ProfileNav.tsx';
 import { ArrowUp, BadgeCheck, CheckCircle2, Reply, Trash2, Users, X } from 'lucide-react';
 import { ConfirmDialog } from './Sheet.tsx';
 import { SwipeToReply } from './SwipeToReply.tsx';
+import { ReplyQuote } from './ReplyQuote.tsx';
+import { GifBubble, GifIcon, GifPicker } from './GifPicker.tsx';
+import type { GifInfo } from '../utils/gif.ts';
 import { useVisualViewport } from '../hooks/useVisualViewportHeight.ts';
+import { useComposerFocus } from '../hooks/useComposerFocus.ts';
 import { PublicRoomMessage, UserPreferences } from '../types.ts';
 import { formatChatTime, sanitizeMessageText } from '../utils/matching-logic.ts';
 import { soundEffects } from '../utils/sound.ts';
@@ -23,6 +27,8 @@ import {
   RoomReactionId,
   setRoomReaction,
   sendPublicRoomMessage,
+  sendRoomGif,
+  roomGifProblemText,
   sendTeamRoomMessage,
   subscribeToPublicRoom,
 } from '../services/publicRoomService.ts';
@@ -66,6 +72,14 @@ export const PublicRoomView: React.FC<PublicRoomViewProps> = ({
     isPublicRoomAvailable() ? 'loading' : 'error'
   );
   const [sendError, setSendError] = useState<string | null>(null);
+  // GIFs: the picker, the GIF being sent, and why the last try failed. The picker stays open until the send succeeds.
+  const [gifOpen, setGifOpen] = useState(false);
+  const [gifSending, setGifSending] = useState(false);
+  const [gifError, setGifError] = useState<string | null>(null);
+  /** Set the instant a send starts, before any state update, so a quick second tap cannot start another. */
+  const gifBusy = useRef(false);
+  /** One id per GIF the member picks, kept across retries so a dropped connection never makes two copies. */
+  const gifAttempt = useRef<{ gifId: string; messageId: string } | null>(null);
   const [inputText, setInputText] = useState('');
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const lastCountRef = useRef(0);
@@ -171,11 +185,21 @@ export const PublicRoomView: React.FC<PublicRoomViewProps> = ({
     setPendingDeleteId(null);
   };
 
+  // Swiping or tapping Reply: focus the message box, keep the latest message in view, and offer a one-tap fallback if the browser
+  // will not raise the keyboard on its own (see hooks/useComposerFocus.ts).
+  const composerFocus = useComposerFocus(inputRef, {
+    coarsePointer,
+    afterFocus: () => {
+      if (stickToBottomRef.current) scrollToBottom(false);
+      inputRef.current?.scrollIntoView?.({ block: 'nearest' });
+    },
+  });
+
   const startReply = (msg: PublicRoomMessage) => {
     setReplyingTo(msg);
     // Admins on this device answer as the team; everyone else replies as themselves.
     if (teamAvailable) setAsTeam(true);
-    inputRef.current?.focus();
+    composerFocus.requestFocus();
   };
 
   const jumpTo = (id: string) => {
@@ -313,6 +337,27 @@ export const PublicRoomView: React.FC<PublicRoomViewProps> = ({
     if (!isSoundMuted) soundEffects.playMessageSent();
   };
 
+  const handleSendGif = async (gif: GifInfo) => {
+    if (gifBusy.current) return;
+    gifBusy.current = true;
+    setGifSending(true);
+    setGifError(null);
+    if (gifAttempt.current?.gifId !== gif.id) gifAttempt.current = { gifId: gif.id, messageId: crypto.randomUUID() };
+    const result = await sendRoomGif(gif.id, gifAttempt.current.messageId);
+    gifBusy.current = false;
+    setGifSending(false);
+    if (result.ok) {
+      gifAttempt.current = null;
+      setGifOpen(false);
+      setReplyingTo(null);
+      if (!isSoundMuted) soundEffects.playMessageSent();
+      return;
+    }
+    // 'gone' means this GIF cannot be sent at all, so the next one starts fresh.
+    if (result.reason === 'gone') gifAttempt.current = null;
+    setGifError(roomGifProblemText(result.reason));
+  };
+
   const chrome = 'var(--header-h) - env(safe-area-inset-top) - var(--tabbar-h)';
 
   return (
@@ -332,13 +377,13 @@ export const PublicRoomView: React.FC<PublicRoomViewProps> = ({
           : { height: `calc(${viewportHeight ? `${viewportHeight}px` : '100dvh'} - ${chrome})` }
       }
     >
-      <div className="px-4 sm:px-5 py-3 border-b border-line flex items-center gap-3">
-        <div className="w-10 h-10 rounded-full bg-raised border border-line flex items-center justify-center text-berry shrink-0">
-          <Users className="w-5 h-5" />
+      <div className="px-4 sm:px-5 py-2 border-b border-line flex items-center gap-2.5">
+        <div className="w-8 h-8 rounded-full bg-raised border border-line flex items-center justify-center text-berry shrink-0">
+          <Users className="w-4 h-4" />
         </div>
-        <div className="min-w-0">
-          <h1 className="text-[length:calc(15px_*_var(--fs,1))] font-semibold text-fg">Galaxy</h1>
-          <p className="text-[length:calc(12px_*_var(--fs,1))] text-subtle truncate">Everyone here can see what you write. Be kind.</p>
+        <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 leading-tight">
+          <h1 className="text-[length:calc(22px_*_var(--fs,1))] sm:text-[length:calc(26px_*_var(--fs,1))] font-semibold tracking-tight text-fg uppercase">Galaxy</h1>
+          <p className="min-w-0 text-[length:calc(12px_*_var(--fs,1))] sm:text-[length:calc(13px_*_var(--fs,1))] text-subtle">Everyone here can see what you write. Be kind.</p>
         </div>
       </div>
 
@@ -394,20 +439,20 @@ export const PublicRoomView: React.FC<PublicRoomViewProps> = ({
                   Q
                 </span>
               ) : (
-                <AnimalAvatar avatar={msg.authorAvatar} seed={msg.authorId || msg.author} className="w-8 h-8" />
+                <MemberAvatar memberId={msg.authorId} avatar={msg.authorAvatar} seed={msg.authorId || msg.author} name={msg.author} className="w-8 h-8" />
               ))}
 
-            <div className={`max-w-[80%] flex flex-col ${msg.isSelf ? 'items-end' : 'items-start'}`}>
-              <div className="flex items-baseline gap-1.5 mb-0.5 px-1 text-[length:calc(12px_*_var(--fs,1))]">
-                {!msg.isSelf && <span className="font-semibold text-fg">{msg.author}</span>}
+            <div className={`min-w-0 max-w-[80%] flex flex-col ${msg.isSelf ? 'items-end' : 'items-start'}`}>
+              <div className="flex max-w-full min-w-0 items-baseline gap-1.5 mb-0.5 px-1 text-[length:calc(12px_*_var(--fs,1))]">
+                {!msg.isSelf && <MemberName memberId={msg.team ? null : msg.authorId} name={msg.author} className="min-w-0 truncate whitespace-nowrap font-semibold text-fg" />}
                 {msg.team && (
                   <span className="inline-flex items-center gap-1 self-center px-1.5 py-px rounded-full bg-berry/15 text-berry text-[length:calc(10.5px_*_var(--fs,1))] font-semibold uppercase tracking-wide">
                     <BadgeCheck className="w-3 h-3" aria-hidden="true" />
                     Team
                   </span>
                 )}
-                {!msg.isSelf && !msg.team && <span className="text-subtle">{msg.authorPronouns}</span>}
-                <span className="text-subtle">{formatChatTime(msg.timestamp)}</span>
+                {!msg.isSelf && !msg.team && <span className="shrink-0 whitespace-nowrap text-subtle">{msg.authorPronouns}</span>}
+                <span className="shrink-0 whitespace-nowrap text-subtle">{formatChatTime(msg.timestamp)}</span>
               </div>
               <SwipeToReply onReply={() => startReply(msg)} className="max-w-full">
                 <ReactableBubble
@@ -430,19 +475,13 @@ export const PublicRoomView: React.FC<PublicRoomViewProps> = ({
                   }`}
                 >
                   {msg.replyTo && (
-                    <button
-                      type="button"
-                      onPointerDown={(e) => e.stopPropagation()}
-                      onPointerUp={(e) => e.stopPropagation()}
-                      onClick={() => jumpTo(msg.replyTo!.id)}
-                      className="block w-full text-left mb-1.5 -mx-1 px-2.5 py-1.5 rounded-xl bg-black/20 border-l-2 border-berry cursor-pointer"
-                      aria-label={`Replying to ${msg.replyTo.author}: ${msg.replyTo.text}`}
-                    >
-                      <span className="block text-[length:calc(12px_*_var(--fs,1))] font-semibold text-berry">{msg.replyTo.author}</span>
-                      <span className="block text-[length:calc(13px_*_var(--fs,1))] text-fg/75 line-clamp-2 [overflow-wrap:anywhere]">{msg.replyTo.text}</span>
-                    </button>
+                    <ReplyQuote tone={msg.isSelf ? 'plum' : 'raised'} author={msg.replyTo.author} text={msg.replyTo.text} onClick={() => jumpTo(msg.replyTo!.id)} />
                   )}
-                  <p className="whitespace-pre-wrap">{msg.text}</p>
+                  {msg.kind === 'gif' && msg.gif ? (
+                    <GifBubble gif={msg.gif} mine={msg.isSelf} />
+                  ) : (
+                    <p className="whitespace-pre-wrap">{msg.text}</p>
+                  )}
                 </ReactableBubble>
               </SwipeToReply>
 
@@ -556,6 +595,11 @@ export const PublicRoomView: React.FC<PublicRoomViewProps> = ({
               Replying to {replyingTo.isSelf ? 'your message' : replyingTo.author}{teamAvailable && asTeam ? ` as ${TEAM_NAME}` : ''}
             </p>
             <p className="text-[length:calc(13px_*_var(--fs,1))] text-muted truncate">{replyingTo.text}</p>
+            {composerFocus.needsTap && (
+              <button type="button" onMouseDown={(e) => e.preventDefault()} onClick={composerFocus.tapToType} className="mt-0.5 text-[length:calc(12px_*_var(--fs,1))] font-semibold text-berry underline underline-offset-2">
+                Tap to type your reply
+              </button>
+            )}
           </div>
           <button
             type="button"
@@ -579,7 +623,7 @@ export const PublicRoomView: React.FC<PublicRoomViewProps> = ({
             if (wrapperRef.current) setSpacerHeight(wrapperRef.current.getBoundingClientRect().height);
             setComposerFocused(true);
           }}
-          onBlur={() => setComposerFocused(false)}
+          onBlur={() => { setComposerFocused(false); composerFocus.dismissHint(); }}
           onKeyDown={(e) => {
             // Phones: Enter is a new line (the send button sends). Desktop: Enter sends, Shift+Enter is a new line.
             if (e.key === 'Enter' && !e.shiftKey && !coarsePointer && !e.nativeEvent.isComposing) {
@@ -589,6 +633,7 @@ export const PublicRoomView: React.FC<PublicRoomViewProps> = ({
           }}
           onChange={(e) => {
             setInputText(e.target.value);
+            composerFocus.dismissHint();
             if (sendError) setSendError(null);
           }}
           maxLength={1000}
@@ -600,6 +645,19 @@ export const PublicRoomView: React.FC<PublicRoomViewProps> = ({
           autoComplete="off"
           className="flex-1 min-w-0 min-h-11 max-h-[7.5rem] px-4 py-[10px] leading-6 resize-none overflow-y-auto rounded-[22px] bg-surface border border-line text-base sm:text-[length:calc(15px_*_var(--fs,1))] text-fg placeholder:text-subtle focus:outline-none focus:border-berry"
         />
+        {!(teamAvailable && asTeam) && (
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => { setGifError(null); setGifOpen(true); }}
+            disabled={status === 'error'}
+            aria-label="Send a GIF"
+            aria-haspopup="dialog"
+            className="w-11 h-11 shrink-0 rounded-full bg-surface border border-line text-muted hover:text-fg flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <GifIcon className="w-5 h-5" />
+          </button>
+        )}
         <button
           type="submit"
           // Keep focus in the input so the keyboard stays open and the tab bar doesn't
@@ -612,6 +670,15 @@ export const PublicRoomView: React.FC<PublicRoomViewProps> = ({
           <ArrowUp className="w-5 h-5" strokeWidth={2.5} />
         </button>
       </form>
+
+      {gifOpen && (
+        <GifPicker
+          busy={gifSending}
+          error={gifError}
+          onSend={(gif) => void handleSendGif(gif)}
+          onClose={() => { if (!gifBusy.current) { setGifOpen(false); gifAttempt.current = null; } }}
+        />
+      )}
 
       {pendingDeleteId && (
         <ConfirmDialog

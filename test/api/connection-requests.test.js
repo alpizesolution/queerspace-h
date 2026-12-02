@@ -92,8 +92,8 @@ test('every status change runs in a transaction, is checked on the server, and l
 
 test('accepting re-checks eligibility, blocks and suspension, reuses a conversation, and uses the existing accepted notification', () => {
   const accept = server.slice(server.indexOf('async function accept('), server.indexOf('async function decline('));
-  assert.match(accept, /isAdultMember\(senderSettings\.data\(\)\)/);
-  assert.match(accept, /isAdultMember\(recipientSettings\.data\(\)\)/);
+  assert.match(accept, /isEligibleMember\(senderSettings\.data\(\), senderProfile\.data\(\)\)/, 'an adult with a saved profile, checked again at acceptance');
+  assert.match(accept, /isEligibleMember\(recipientSettings\.data\(\), recipientProfile\.data\(\)\)/);
   assert.match(accept, /senderSuspension\.exists \|\| recipientSuspension\.exists/);
   assert.match(accept, /blockedEither\(/);
   assert.match(accept, /signalsPairs'\)\.where\('participants', '==', \[data\.senderId, uid\]\.sort\(\)\)/, 'an existing conversation is found first');
@@ -135,9 +135,9 @@ test('the new collections are server-only in the rules, with an admin-only audit
   assert.deepEqual(indexes.map((i) => i.fields.map((f) => `${f.fieldPath}:${f.order}`).join(',')).sort(), ['recipientId:ASCENDING,createdAt:DESCENDING', 'senderId:ASCENDING,createdAt:DESCENDING']);
 });
 
-test('no new serverless function and no new bottom-navigation destination', () => {
+test('no new serverless function from connection requests, and Signals is still a navigation target (reached from the header Inbox)', () => {
   assert.ok(fs.existsSync('api/_requests.js'), 'the new code lives in an underscore file, which is not deployed as a function');
-  assert.match(read('src/components/BottomNavigation.tsx'), /export type NavTarget = 'home' \| 'setup' \| 'public' \| 'unsaid' \| 'community' \| 'signals';/);
+  assert.match(read('src/components/BottomNavigation.tsx'), /export type NavTarget = 'home' \| 'setup' \| 'public' \| 'unsaid' \| 'community' \| 'atlas' \| 'signals';/);
 });
 
 // --------------------------------------------------------------------------------------------------- the screens
@@ -150,6 +150,7 @@ const board = read('src/components/LookingForView.tsx');
 test('Signals gets Inbox and Requests, with Incoming and Sent inside Requests, and the inbox is untouched', () => {
   assert.match(view, /\[\['inbox', 'Inbox'\], \['requests', 'Requests'\]\]/);
   assert.match(view, /section === 'requests' \? \(\s*<ConnectionRequestsPanel/);
+  assert.equal(view.includes('TestsPanel'), false, 'Tests live in the composer, not the inbox');
   for (const kept of ['Invitations', 'Active', 'Past', 'SignalsConversation', 'respondToInvitation', 'answerFromDialog']) assert.ok(view.includes(kept), kept);
   assert.match(panel, /\['incoming', 'Incoming'/);
   assert.match(panel, /\['sent', 'Sent'/);
@@ -205,7 +206,8 @@ test('notifications are generic: a banner with no name or message, a badge count
   assert.match(app, /You have a new connection request\./);
   const banner = app.slice(app.indexOf('You have a new connection request.') - 400, app.indexOf('You have a new connection request.') + 400);
   assert.doesNotMatch(banner, /message|displayName|\.name/);
-  assert.equal((app.match(/signalsInbox\.requestIds\.length/g) || []).length, 2, 'waiting requests count on the tab badge');
+  assert.equal((app.match(/signalsInbox\.requestIds\.length/g) || []).length, 1, 'waiting requests count on the tab badge (one shared total)');
+  assert.match(app, /badges=\{\{ signals: signalsBadge,/);
   assert.match(read('src/hooks/useSignalsInbox.ts'), /takeNewIds\(next\.requestIds, seenRequests\)/);
   assert.match(read('src/hooks/useSignalsInbox.ts'), /if \(!first\) requested\.forEach/);
 });
@@ -268,7 +270,7 @@ test('only retryable failures are retried; anything else is raised at once', asy
 
 test('every transaction is one SDK attempt, so the SDK cannot multiply the wait behind the retry\'s back', () => {
   assert.match(server, /db\.runTransaction\(update, \{ maxAttempts: 1 \}\)/);
-  assert.equal((server.match(/return once\(db, async tx =>/g) || []).length, 4, 'create, accept, decline and withdraw');
+  assert.equal((server.match(/return once\(db, async tx =>/g) || []).length, 5, 'create, accept, decline, withdraw, and the pause switch for a Cosmos post');
   assert.doesNotMatch(server, /return db\.runTransaction\(/, 'no transaction is left on the SDK default of 5 attempts');
 });
 

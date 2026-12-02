@@ -43,7 +43,8 @@ test('the two banners and the inbox share requests instead of each asking for ev
   assert.match(view, /const invitations = await fetchPendingInvitations\(\);/);
   assert.match(view, /return \(await fetchPair\(pairId\)\)\?\.partner\?\.displayName/, 'one connection, not the whole list');
   assert.match(view, /readInboxCache\(auth\?\.currentUser\?\.uid\)\?\.pairs\.find/, 'the remembered inbox answers first');
-  assert.match(list, /const pending = inFlight\.get\(path\);\s*if \(pending\) return pending as Promise<T>;/);
+  // An ordinary caller joins a request already out; a refresh after a known change (fresh) does not, so it can never get an older answer.
+  assert.match(list, /const pending = inFlight\.get\(path\);\s*if \(pending && !fresh\) return pending as Promise<T>;/);
   assert.doesNotMatch(view, /signalsRequest<\{ pairs: SignalPair\[\] \}>\('\/api\/signals\?view=pairs'\)/, 'no more un-paged list request');
 });
 
@@ -76,7 +77,7 @@ test('skeletons are quiet, match the real layout, and stay still when reduced mo
   assert.match(skeleton, /role="status" aria-busy="true" aria-label="Loading profile"/);
   assert.match(skeleton, /rows = 6/, 'about six rows');
   assert.doesNotMatch(skeleton, /shimmer|gradient|animate-spin|animate-bounce/, 'no shimmer or other effects');
-  const real = view.match(/className="(-mx-2 flex min-h-16 w-\[calc\(100%\+1rem\)\] items-center gap-3 rounded-2xl px-2 py-2\.5)/);
+  const real = view.match(/className=\{`(-mx-2 flex min-h-16 w-\[calc\(100%\+1rem\)\] items-center gap-3 rounded-2xl px-2 py-2\.5)/);
   assert.ok(real, 'the real inbox row');
   const sized = 'flex min-h-16 w-[calc(100%+1rem)] items-center gap-3';
   assert.ok(skeleton.includes(`-mx-2 ${sized} px-2 py-2.5`), 'the skeleton row has the same size, spacing and position');
@@ -100,7 +101,7 @@ test('remembered profile data is only what the server already allowed, only for 
   assert.match(profileService, /export function peekMemberProfile\(memberId: string, now: number = Date\.now\(\)\)/);
   assert.match(profileService, /now - hit\.at < PROFILE_CACHE_MS/);
   assert.match(profileService, /if \(isOwn\(memberId\)\) return null;/, 'your own posts are always read fresh');
-  assert.match(profileService, /else if \(after === null && !isOwn\(memberId\)\) postsCache\.set/);
+  assert.match(profileService, /else if \(after === null && !isOwn\(memberId\) && outcome\.page\.posts\.length > 0\) postsCache\.set/, 'an empty answer is never remembered');
   assert.match(profileService, /if \(!isOwn\(memberId\)\) lookingForCache\.set/);
   assert.doesNotMatch(profileService, /allowStale|stale/i, 'a stale profile is never shown, so a changed privacy choice or a block takes effect');
   assert.match(profileService, /postsCache\.clear\(\);\s*lookingForCache\.clear\(\);/, 'cleared with the profile cache');

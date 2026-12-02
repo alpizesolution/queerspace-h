@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "./cosmos.css";
 
 /*
  * QUEERSPACE design tokens.
@@ -63,12 +64,26 @@ html[data-fontsize='large'] { --fs: 1.2; }
 
 :root {
   color-scheme: dark;
+  /* The Echoes reaction icons at rest (muted lavender-gray). Chosen reactions use --color-lavender, which also follows the theme. */
+  --reaction-rest: #a99db3;
+  /* Echoes: the soft accents of the Connect and Uplift categories (Release keeps lavender and berry). */
+  --echo-connect: #8fc1e3;
+  --echo-uplift: #f0c987;
   --header-h: 3.5rem;
   --tabbar-h: calc(3.5rem + env(safe-area-inset-bottom));
+  /* The tab bar's space, which (unlike --tabbar-h) does NOT drop to 0 while a text field is focused. A screen whose own layout must not jump when
+     the keyboard comes and goes (ATLAS: its form sheet sits at the bottom, and a jump between touch-down and touch-up loses the tap on Save) uses this. */
+  --tabbar-h-steady: calc(3.5rem + env(safe-area-inset-bottom));
+  /* What sits above a Signals conversation: the app header and the top safe area, or nothing when the header is hidden (below). */
+  --chat-top-chrome: calc(var(--header-h) + env(safe-area-inset-top));
+  --chat-safe-top: 0px;
 }
 
 html[data-theme='light'] {
   color-scheme: light;
+  --reaction-rest: #85778f;
+  --echo-connect: #2f6a96;
+  --echo-uplift: #94650f;
   --color-ink: #fbf9fc;
   --color-surface: #ffffff;
   --color-raised: #f2edf6;
@@ -84,6 +99,48 @@ html[data-theme='light'] {
   --color-danger: #bd334f;
 }
 
+/*
+ * Comfort Cards get their own surface, text and button colours in each theme, so a card reads the same whether it sits in a pink
+ * outgoing bubble, a dark or pale incoming bubble, or the picker. Every pair below was measured (see docs/comfort-cards-contrast.md):
+ * text 4.5:1 or better, button and card edges 3:1 or better. The accent per category is decorative plus the selected state; its
+ * light-theme shade is darker so that text and a light label on it still pass.
+ */
+:root {
+  --card-bg: #211327;
+  --card-border: #a77fb8;
+  --card-text: #ffffff;
+  --card-label: #e8b5ff;
+  --card-meta: #c9b8d0;
+  --card-btn-bg: #49304f;
+  --card-btn-hover: #5a3d62;
+  --card-btn-active: #6a4874;
+  --card-btn-text: #ffffff;
+  --card-btn-border: #a77fb8;
+  --card-focus: #e8b5ff;
+  --card-btn-disabled-bg: #2c1d33;
+  --card-btn-disabled-text: #b8a9bd;
+}
+
+html[data-theme='light'] {
+  --card-bg: #ffffff;
+  --card-border: #8c64a3;
+  --card-text: #291b32;
+  --card-label: #75418e;
+  --card-meta: #5f5068;
+  --card-btn-bg: #ede2f2;
+  --card-btn-hover: #e1d0ea;
+  --card-btn-active: #d5bfe2;
+  --card-btn-text: #56316b;
+  --card-btn-border: #8c64a3;
+  --card-focus: #75418e;
+  --card-btn-disabled-bg: #f2edf6;
+  --card-btn-disabled-text: #6f6276;
+}
+
+/* A category accent: the pastel on the dark theme, a deeper shade on the light theme. Set --accent-d and --accent-l ("r g b"). */
+.cc-accent { --accent: var(--accent-d); }
+html[data-theme='light'] .cc-accent { --accent: var(--accent-l); }
+
 html[data-theme='light'] .btn-primary,
 html[data-theme='light'] .btn-danger {
   color: #ffffff;
@@ -97,6 +154,7 @@ html[data-theme='light'] .btn-secondary:hover {
   :root {
     --header-h: 4rem;
     --tabbar-h: 0px;
+    --tabbar-h-steady: 0px;
   }
 }
 
@@ -202,6 +260,10 @@ body {
   .chip-active {
     @apply bg-plum/40 border-berry/60 text-fg;
   }
+  /* A smaller chip, for second-level choices (Echoes categories inside a group). */
+  .chip-sm {
+    @apply h-8 px-3 gap-1 text-[12px];
+  }
 
   .tag {
     @apply inline-flex items-center h-6 px-2.5 rounded-full text-[11px] font-medium whitespace-nowrap
@@ -263,6 +325,24 @@ body {
 .anim-fade { animation: qs-fade 160ms ease-out both; }
 .anim-rise { animation: qs-rise 220ms cubic-bezier(0.16, 1, 0.3, 1) both; }
 .anim-pop { animation: qs-pop 200ms cubic-bezier(0.16, 1, 0.3, 1) both; }
+/* Echoes cards for the Connect and Uplift categories: a soft tint of the category's accent, in both themes. */
+.echo-tone-connect { --echo-tone: var(--echo-connect); }
+.echo-tone-uplift { --echo-tone: var(--echo-uplift); }
+.echo-card-tone {
+  border-color: color-mix(in srgb, var(--echo-tone) 26%, transparent);
+  background-image: linear-gradient(135deg, color-mix(in srgb, var(--echo-tone) 10%, transparent), var(--color-surface) 45%, var(--color-surface));
+}
+.echo-tag-tone { color: var(--echo-tone); }
+/* A warm bar down the side of an Uplift reply. */
+.echo-reply-bar { border-left: 2px solid color-mix(in srgb, var(--echo-tone) 50%, transparent); }
+
+/* A reaction that was just chosen: one small bounce (the reduced-motion rule below switches it off). */
+@keyframes qs-react {
+  0% { transform: scale(1); }
+  45% { transform: scale(1.3); }
+  100% { transform: scale(1); }
+}
+.reaction-pop { animation: qs-react 220ms cubic-bezier(0.16, 1, 0.3, 1); }
 /* "You matched!" celebration (MatchCelebration.tsx). */
 .match-celebration { animation: qs-fade 200ms ease-out both; }
 .match-avatar-left { animation: match-left 650ms cubic-bezier(0.34, 1.4, 0.64, 1) both; }
@@ -290,6 +370,42 @@ body {
 }
 .anim-flash { animation: qs-flash 1.2s ease-out; }
 .anim-ping { animation: qs-ping 1.8s cubic-bezier(0, 0, 0.2, 1) infinite; }
+
+/*
+ * The Seek searching heart: a small continuous shake (left and right, with a slight tilt) and a soft pulse. Plain transform keyframes
+ * (translate3d, rotate, scale) on a wrapper span, so Safari on iPhone runs it on the GPU. The class is only on the heart while a search is
+ * running and comes off the instant it stops. iOS Safari needs no -webkit- prefix for any of this.
+ */
+@keyframes qs-heart-vibe {
+  0%, 100% { transform: translate3d(0, 0, 0) rotate(0deg) scale(1); }
+  12.5% { transform: translate3d(-1.5px, 0, 0) rotate(-5deg) scale(1.05); }
+  25% { transform: translate3d(1.5px, 0, 0) rotate(5deg) scale(1.08); }
+  37.5% { transform: translate3d(-1.5px, 0, 0) rotate(-4deg) scale(1.05); }
+  50% { transform: translate3d(1px, 0, 0) rotate(4deg) scale(1); }
+  62.5% { transform: translate3d(-1px, 0, 0) rotate(-3deg) scale(1.05); }
+  75% { transform: translate3d(1px, 0, 0) rotate(3deg) scale(1.08); }
+  87.5% { transform: translate3d(-0.5px, 0, 0) rotate(-2deg) scale(1.03); }
+}
+@keyframes qs-heart-calm {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.06); }
+}
+.anim-heart-vibe {
+  display: inline-flex;
+  transform-origin: 50% 50%;
+  animation: qs-heart-vibe 1.2s ease-in-out infinite;
+}
+/*
+ * The page-wide reduced-motion rule above cuts every animation to one 0.01 ms run, which is also what stops this heart on an iPhone with
+ * Reduce Motion on. For people who prefer less motion the heart gets a slow, gentle pulse instead of the shake: no sideways movement, no tilt.
+ */
+@media (prefers-reduced-motion: reduce) {
+  .anim-heart-vibe.anim-heart-vibe {
+    animation-name: qs-heart-calm !important;
+    animation-duration: 2.4s !important;
+    animation-iteration-count: infinite !important;
+  }
+}
 
 @keyframes qs-drawer {
   from { transform: translateX(100%); }
@@ -328,6 +444,21 @@ body {
   border-radius: 9999px;
 }
 
+/*
+ * Inside a Signals conversation on a phone or tablet the app header is hidden: the conversation has its own header (back, avatar,
+ * name, actions), so the screen gets that height back. The bottom tab bar stays. The conversation then clears the top safe area
+ * itself. On a desktop nothing changes. (Same "not a desktop" test as the tab-bar rule below.)
+ */
+@media (max-width: 1023px), (pointer: coarse) and (max-width: 1439px), (pointer: none) and (max-width: 1439px) {
+  [data-signals-chat='open'] [data-app-header] {
+    display: none;
+  }
+  [data-signals-chat='open'] {
+    --chat-top-chrome: 0px;
+    --chat-safe-top: env(safe-area-inset-top);
+  }
+}
+
 /* Hide the tab bar while typing on phones and tablets so the keyboard never stacks on top of it. */
 @media (max-width: 1023px), (pointer: coarse) and (max-width: 1439px), (pointer: none) and (max-width: 1439px) {
   :root:has(input[type="text"]:focus, input[type="search"]:focus, textarea:focus) {
@@ -346,4 +477,147 @@ body {
   .brand-fade.brand-fade {
     transition-duration: 400ms !important;
   }
+}
+
+/* Stardust: a few small sparks that drift out once when Stardust is given. Nothing moves for people who prefer less motion. */
+.stardust-spark {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 3px;
+  height: 3px;
+  margin: -1.5px 0 0 -1.5px;
+  border-radius: 9999px;
+  background: var(--color-lavender);
+  pointer-events: none;
+  animation: stardust-spark 600ms ease-out forwards;
+}
+@keyframes stardust-spark {
+  from { opacity: 0.95; transform: translate(0, 0) scale(1); }
+  to { opacity: 0; transform: translate(var(--sx), var(--sy)) scale(0.4); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .stardust-spark { animation: none; opacity: 0; }
+}
+
+/* Two Truths and a Lie: the answer fades and settles in when a game is answered while you are watching. The page-wide reduced-motion rule removes it. */
+@keyframes qs-reveal {
+  from { opacity: 0; transform: translateY(4px) scale(0.985); }
+  to { opacity: 1; transform: none; }
+}
+.anim-reveal { animation: qs-reveal 520ms cubic-bezier(0.16, 1, 0.3, 1) both; }
+
+/* Buy Me a Coffee widget (utils/bmcWidget.ts): shown on the Our Story page only, and lifted above the phone tab bar. */
+html:not(.bmc-widget-visible) #bmc-wbtn,
+html:not(.bmc-widget-visible) div:has(> #bmc-iframe) {
+  display: none !important;
+}
+#bmc-wbtn {
+  bottom: calc(var(--tabbar-h) + 18px) !important;
+}
+
+/* On a phone the widget's own panel is 420px wide and runs off the screen. Here it becomes a card that fits: the width of
+   the screen less a margin, sitting just above the widget button and the tab bar, and no taller than the space above them.
+   The widget marks the open panel with an inline opacity of 1; its close button is pinned to the card's corner. */
+@media (max-width: 479.98px) {
+  :root {
+    --bmc-bottom: calc(var(--tabbar-h) + 92px);
+    --bmc-height: min(540px, calc(100dvh - var(--bmc-bottom) - env(safe-area-inset-top) - 12px));
+  }
+  #bmc-iframe {
+    top: auto !important;
+    right: 12px !important;
+    bottom: var(--bmc-bottom) !important;
+    left: 12px !important;
+    width: calc(100vw - 24px) !important;
+    max-width: calc(100vw - 24px) !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    border-radius: 16px !important;
+  }
+  #bmc-iframe[style*="opacity: 1"] {
+    height: var(--bmc-height) !important;
+  }
+  div:has(> #bmc-iframe[style*="opacity: 1"]) #bmc-close-btn {
+    visibility: visible !important;
+    top: calc(100dvh - var(--bmc-bottom) - var(--bmc-height) + 8px) !important;
+    right: 20px !important;
+    width: 32px !important;
+    height: 32px !important;
+    background: #fff;
+    box-shadow: 0 1px 6px rgba(0, 0, 0, 0.25);
+    cursor: pointer;
+  }
+}
+
+/* ============================================================================================================================
+   ATLAS: a shared map of memories. Stars are individual memories; the map itself is darkened to sit in the app's night sky.
+   ============================================================================================================================ */
+.atlas-map.leaflet-container { background: #0f0a16; font-family: inherit; outline: none; }
+/* Leaflet's panes and controls use z-index up to 1000. Containing them here keeps every map label, marker, control and credit BELOW the memory card (z-900, a sibling), never over it. */
+.atlas-map.leaflet-container { isolation: isolate; z-index: 0; }
+/* Standard (light) OpenStreetMap-style tiles are inverted into a deep violet night map; a provider that already serves a dark
+   style sets VITE_ATLAS_TILE_TONE=dark and is shown as it is. */
+/* The labels-only layer (VITE_ATLAS_LABELS_URL) is brightened on its own: a dark basemap's labels are dim grey, and this makes them crisp
+   soft light text (readable, not stark white) while the roads and buildings below it are shown exactly as the provider draws them (no filter on the base). */
+.atlas-labels { filter: brightness(1.55) contrast(1.1); }
+/* Tiles the sea-label code draws to a canvas (see utils/maskedTileLayer.ts) must blend exactly like the plain image tiles next to them:
+   Leaflet's own stylesheet gives `img.leaflet-tile` this blend mode but not a canvas, so without it those tiles' text would look different. */
+.atlas-map canvas.leaflet-tile { mix-blend-mode: plus-lighter; }
+/* Our own "West Philippine Sea" label (utils/atlasSeaLabelLayer.ts), drawn to match CARTO's grey italic sea names (about 70px wide, three lines; measured against the real tiles) once the labels filter
+   above has brightened them. It fades in and out so the swap with CARTO's own label at zoom 6/7 and 13/14 is not a flash. */
+.atlas-sealabel { background: none; border: 0; pointer-events: none; opacity: 0; transition: opacity 0.22s ease; text-align: center; font-style: italic; font-weight: 700; font-size: 13px; line-height: 13.3px; letter-spacing: 0.06em; color: rgb(124 124 124); white-space: nowrap; display: flex; align-items: center; justify-content: center; }
+.atlas-sealabel.is-on { opacity: 1; }
+[data-atlas-tone='light'] .leaflet-tile-pane { filter: invert(1) hue-rotate(205deg) saturate(0.55) brightness(0.8) contrast(1.05); }
+.atlas-map .leaflet-top.leaflet-left { left: auto; right: 0; }
+.atlas-map .leaflet-bar { border: 1px solid var(--color-line); box-shadow: 0 4px 14px rgb(0 0 0 / 0.4); }
+.atlas-map .leaflet-bar a,
+.atlas-map .leaflet-bar a:hover { background: var(--color-raised); color: var(--color-fg); border-bottom-color: var(--color-line); width: 34px; height: 34px; line-height: 34px; }
+.atlas-map .leaflet-bar a:hover { background: var(--color-surface); }
+/* .leaflet-container raises the specificity: Leaflet's own stylesheet loads later and would otherwise paint this strip white (grey text on white). */
+.atlas-map.leaflet-container .leaflet-control-attribution { background: rgb(18 11 23 / 0.82); color: #cfc6d6; font-size: 10.5px; padding: 2px 10px 2px 6px; border-top-left-radius: 6px; }
+.atlas-map.leaflet-container .leaflet-control-attribution a { color: var(--color-lavender); text-decoration: underline; text-underline-offset: 2px; }
+/* Below the sm breakpoint the round New-memory button sits over the map's bottom-right corner; keep the credit clear of it so both credits stay visible. */
+@media (max-width: 639px) { .atlas-map .leaflet-bottom.leaflet-right { right: 4.5rem; } }
+
+.atlas-star { background: none; border: 0; cursor: pointer; }
+/* While a place is being chosen, saved stars step aside so a tap anywhere (even on one) selects that spot; only the chosen marker stays draggable. */
+.atlas-picking .atlas-map { cursor: crosshair !important; }
+.atlas-picking .atlas-star:not(.atlas-pick) { pointer-events: none !important; }
+.atlas-picking .atlas-pick { pointer-events: auto !important; cursor: grab; }
+/* A memory star: small, no ring or halo. A thin dark outline keeps it readable on the map; the fill is a pink-to-purple gradient that slowly drifts between the two. */
+.atlas-star__edge,
+.atlas-star__core { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); clip-path: polygon(50% 0, 61% 39%, 100% 50%, 61% 61%, 50% 100%, 39% 61%, 0 50%, 39% 39%); transition: transform 0.18s ease; }
+.atlas-star__edge { width: 17px; height: 17px; background: #140b1c; }
+.atlas-star__core { width: 13px; height: 13px; background: linear-gradient(135deg, #ff7ac8 0%, #b878ff 50%, #ff7ac8 100%); background-size: 220% 220%; animation: atlas-hue 4.6s ease-in-out infinite; }
+.atlas-star:hover .atlas-star__edge,
+.atlas-star:hover .atlas-star__core,
+.atlas-star:focus-visible .atlas-star__edge,
+.atlas-star:focus-visible .atlas-star__core { transform: translate(-50%, -50%) scale(1.25); }
+/* Your own stars lean rosier; the star being read grows and gets a soft glow that follows the star's own shape (no circle). */
+.atlas-star--mine .atlas-star__core { background-image: linear-gradient(135deg, #ff8fb8 0%, #d77cff 50%, #ff8fb8 100%); }
+.atlas-star--selected { filter: drop-shadow(0 0 4px rgb(255 140 225 / 0.85)); }
+.atlas-star--selected .atlas-star__edge,
+.atlas-star--selected .atlas-star__core { transform: translate(-50%, -50%) scale(1.5); }
+.atlas-star__count { position: absolute; right: 5px; top: 5px; min-width: 14px; height: 14px; padding: 0 3px; border-radius: 9999px; background: var(--color-berry); color: #120b17; font: 700 9.5px/14px var(--font-sans); text-align: center; box-shadow: 0 0 0 2px #120b17; }
+.atlas-dot { width: 12px; height: 12px; flex: none; background: linear-gradient(135deg, #ff7ac8, #b878ff); clip-path: polygon(50% 0, 61% 39%, 100% 50%, 61% 61%, 50% 100%, 39% 61%, 0 50%, 39% 39%); }
+.atlas-chip { border: 1px solid var(--color-line); background: rgb(36 24 41 / 0.92); color: var(--color-fg); border-radius: 9999px; padding: 0.4rem 0.85rem; font-size: calc(12.5px * var(--fs, 1)); line-height: 1.3; backdrop-filter: blur(8px); box-shadow: 0 4px 14px rgb(0 0 0 / 0.35); }
+
+.atlas-feature { background: radial-gradient(120% 160% at 0% 0%, rgb(142 84 126 / 0.34), transparent 58%), linear-gradient(135deg, #1d1228 0%, #140c1b 100%); }
+.atlas-feature__stars { position: absolute; inset: 0; pointer-events: none; opacity: 0.85;
+  background:
+    radial-gradient(1.5px 1.5px at 72% 28%, #e9ddff, transparent 60%),
+    radial-gradient(1px 1px at 84% 62%, #c8b5e6, transparent 60%),
+    radial-gradient(2px 2px at 91% 30%, #fff, transparent 60%),
+    radial-gradient(1px 1px at 63% 74%, #e9ddff, transparent 60%),
+    radial-gradient(1.5px 1.5px at 55% 22%, #c8b5e6, transparent 60%); }
+
+@keyframes atlas-hue { 0%, 100% { background-position: 0% 0%; opacity: 0.88; } 50% { background-position: 100% 100%; opacity: 1; } }
+@keyframes atlas-rise { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: translateY(0); } }
+@media (prefers-reduced-motion: reduce) {
+  .atlas-sealabel { transition: none; }
+  .atlas-star__core { animation: none; }
+  .atlas-star__core,
+  .atlas-star__edge { transition: none; }
+  [class*='animate-[atlas-rise'] { animation: none !important; }
 }

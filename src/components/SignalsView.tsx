@@ -8,7 +8,8 @@ import { ConnectionRequestsPanel } from './ConnectionRequestsPanel.tsx';
 import { AnimalAvatar } from './AnimalAvatar.tsx';
 import { isValidAvatar } from '../utils/avatar.ts';
 import type { SignalsInboxState } from '../hooks/useSignalsInbox.ts';
-import { formatUnread } from '../services/signalsInbox.ts';
+import type { NsfwPreference } from '../utils/nsfwPreference.ts';
+import { formatUnread, sortByActivity } from '../services/signalsInbox.ts';
 import {
   fetchPair,
   fetchPairsPage,
@@ -37,7 +38,9 @@ async function signalsRequest<T>(path: string, body?: Record<string, unknown>): 
   if (!response.ok) {
     const messages: Record<string, string> = {
       unauthenticated: 'Your session needs to refresh. Please try again.',
-      not_allowed: 'You are not allowed to change this connection.',
+      not_allowed: 'You are not allowed to do that in this connection.',
+      invalid_test: 'That test isn’t available.',
+      account_unavailable: 'Messaging is temporarily unavailable for this account.',
       pair_not_found: 'This connection could not be found.',
       pair_not_active: 'This connection is no longer active.',
       invitation_not_pending: 'This invitation was already answered.',
@@ -104,12 +107,20 @@ export const SignalsView: React.FC<{
   isSoundMuted?: boolean;
   /** A connection to open as soon as the list has loaded (from a notification). */
   requestedPairId?: string | null;
+  /** The conversation that was open when the member left Signals, so coming back returns to it. */
+  initialPairId?: string | null;
+  /** Which conversation is open and whether it is on screen (App uses this to hide its header on a phone). */
+  onConversationState?: (state: { openPairId: string | null; visible: boolean }) => void;
   onRequestedPairHandled?: () => void;
   /** Which area to open first: the usual inbox, or Requests (from a Looking For shortcut or a request banner). */
   initialSection?: 'inbox' | 'requests';
   onInitialSectionHandled?: () => void;
   onBlockMember?: (memberId: string) => void;
-}> = ({ inbox, isSoundMuted = false, requestedPairId = null, onRequestedPairHandled, initialSection = 'inbox', onInitialSectionHandled, onBlockMember }) => {
+  /** The member's own NSFW setting, passed to the conversation (it decides whether NSFW Cards can be sent or read). */
+  nsfwPreference?: NsfwPreference;
+  /** Opens the app's settings. */
+  onOpenSettings?: () => void;
+}> = ({ inbox, isSoundMuted = false, requestedPairId = null, initialPairId = null, onConversationState, onRequestedPairHandled, initialSection = 'inbox', onInitialSectionHandled, onBlockMember, nsfwPreference = 'hide', onOpenSettings }) => {
   const [section, setSection] = useState<'inbox' | 'requests'>(initialSection);
   useEffect(() => {
     onInitialSectionHandled?.();
@@ -132,42 +143,57 @@ export const SignalsView: React.FC<{
   const moreBusy = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [openPairId, setOpenPairId] = useState<string | null>(null);
+  const [openPairId, setOpenPairId] = useState<string | null>(initialPairId);
   const [privacyOpen, setPrivacyOpen] = useState(false);
   const [selectedInvitationId, setSelectedInvitationId] = useState<string | null>(null);
   const [invitationError, setInvitationError] = useState<string | null>(null);
   const [invitationAction, setInvitationAction] = useState<'accept' | 'decline' | null>(null);
 
-  const loadPairs = useCallback(async (quiet = false) => {
+  /** The list as last shown, readable outside a state update (so a refresh can tell whether deeper pages are already loaded). */
+  const pairsRef = useRef(pairs);
+  pairsRef.current = pairs;
+  /** Counts refreshes: only the newest one may change the screen, so a slow, older answer can never overwrite a newer one. */
+  const loadGeneration = useRef(0);
+
+  /**
+   * Reads the first page and the waiting invitations. `fresh` is for a refresh that follows a known change (a new rev from the live
+   * inbox, an accepted invitation): it never joins a request that was sent before the change, which would give the old list back.
+   */
+  const loadPairs = useCallback(async (quiet = false, fresh = false) => {
     if (!isFirebaseConfigured) {
       setError('Connect Firebase to use Signals. Your other QUEERSPACE features remain available.');
       setLoading(false);
       return;
     }
+    const generation = ++loadGeneration.current;
+    // The revision the answer is valid for is the one when it was ASKED, not when it came back.
+    const revAtStart = latestRev.current;
     // Content that is already on screen stays: only a first load with nothing to show uses the skeleton.
     if (!loadedOnce.current && !quiet) setLoading(true);
     setRefreshing(true);
     setError(null);
     try {
-      const [page, pending] = await Promise.all([fetchPairsPage(null), fetchPendingInvitations()]);
-      let kept = false;
-      setPairs((current) => {
-        const merged = mergeFirstPage(current, page.pairs);
-        kept = merged.length > page.pairs.length;
-        return merged;
-      });
+      const [page, pending] = await Promise.all([fetchPairsPage(null, fresh), fetchPendingInvitations(fresh)]);
+      if (generation !== loadGeneration.current) return;
+      const merged = mergeFirstPage(pairsRef.current, page.pairs);
+      const kept = merged.length > page.pairs.length;
+      pairsRef.current = merged;
+      setPairs(merged);
       // If pages further down were already loaded, their cursor still points to what comes next.
       const cursor = kept ? cursorRef.current : page.nextCursor;
       cursorRef.current = cursor;
       setNextCursor(cursor);
       setInvitations(pending);
       loadedOnce.current = true;
-      loadedRev.current = latestRev.current;
+      loadedRev.current = revAtStart;
     } catch (err) {
+      if (generation !== loadGeneration.current) return;
       setError(err instanceof Error ? err.message : 'Could not load your connections.');
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (generation === loadGeneration.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, []);
 
@@ -220,7 +246,7 @@ export const SignalsView: React.FC<{
   useEffect(() => {
     if (inbox === undefined || inbox.rev === lastRev.current) return;
     lastRev.current = inbox.rev;
-    void loadPairs(true);
+    void loadPairs(true, true);
   }, [inbox?.rev, loadPairs]);
 
   const invitationsRef = useRef<HTMLDivElement>(null);
@@ -255,7 +281,7 @@ export const SignalsView: React.FC<{
       setInvitations((current) => current.map((item) => item.id === invitation.id ? { ...item, status: result.status as SignalInvitation['status'] } : item));
       if (action === 'accept' && result.status === 'accepted') {
         setNotice(`Connected with ${nameOf(invitation.partner)}.`);
-        await loadPairs();
+        await loadPairs(false, true);
       } else if (action === 'decline') {
         setNotice('Invitation declined. No message was sent.');
       } else if (action === 'revoke') {
@@ -298,7 +324,8 @@ export const SignalsView: React.FC<{
 
   const pendingReceived = invitations.filter((item) => item.direction === 'received' && item.status === 'pending');
   const pendingSent = invitations.filter((item) => item.direction === 'sent' && item.status === 'pending');
-  const activePairs = pairs.filter((pair) => pair.status === 'active');
+  // Conversations with unread messages first, then the most recently active.
+  const activePairs = sortByActivity(pairs.filter((pair) => pair.status === 'active'), inbox?.unread ?? {}, inbox?.last ?? {});
   const endedPairs = pairs.filter((pair) => pair.status === 'ended');
   const selectedInvitation = pendingReceived.find((item) => item.id === selectedInvitationId) ?? null;
   const acceptedNotes = (inbox?.acceptedUnread ?? []).flatMap((id) => {
@@ -316,7 +343,7 @@ export const SignalsView: React.FC<{
       onRequestedPairHandled?.();
     } else if (retriedRequestedPair.current !== requestedPairId) {
       retriedRequestedPair.current = requestedPairId;
-      void loadPairs(true);
+      void loadPairs(true, true);
     } else {
       onRequestedPairHandled?.();
     }
@@ -337,10 +364,17 @@ export const SignalsView: React.FC<{
     invitationsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }, [loading, pendingReceived.length]);
 
+  // Tell App which conversation is open and whether it is actually showing, so it can hide its own header on a phone.
+  const conversationVisible = Boolean(openPairId && pairs.find((pair) => pair.id === openPairId)?.status === 'active');
+  useEffect(() => {
+    onConversationState?.({ openPairId, visible: conversationVisible });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openPairId, conversationVisible]);
+
   if (openPairId) {
     const selectedPair = pairs.find((pair) => pair.id === openPairId);
     if (selectedPair?.status === 'active') {
-      return <SignalsConversation pairId={openPairId} partnerId={selectedPair.participants?.find((id) => id !== auth?.currentUser?.uid)} partner={selectedPair.partner} isSoundMuted={isSoundMuted} onBack={() => setOpenPairId(null)} onEnd={() => endPair(openPairId)} />;
+      return <SignalsConversation pairId={openPairId} partnerId={selectedPair.participants?.find((id) => id !== auth?.currentUser?.uid)} partner={selectedPair.partner} liveAt={inbox?.last[openPairId] && !inbox.last[openPairId].mine ? inbox.last[openPairId].at : null} isSoundMuted={isSoundMuted} nsfwPreference={nsfwPreference} onOpenSettings={onOpenSettings} onBack={() => setOpenPairId(null)} onEnd={() => endPair(openPairId)} />;
     }
   }
 
@@ -399,8 +433,14 @@ export const SignalsView: React.FC<{
           <button type="button" onClick={() => setNotice(null)} aria-label="Dismiss notice" className="flex h-8 w-8 items-center justify-center text-muted hover:text-fg"><X className="h-4 w-4" /></button>
         </div>
       )}
+      {inbox?.reconnecting && !inbox.error && (
+        <p role="status" data-testid="inbox-reconnecting" className="mb-3 flex items-center gap-2 rounded-xl border border-line px-3 py-2 text-xs text-muted"><LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> Reconnecting live updates…</p>
+      )}
       {inbox?.error && !error && (
-        <p role="status" className="mb-3 rounded-xl border border-line px-3 py-2 text-xs text-muted">{inbox.error}</p>
+        <p role="status" data-testid="inbox-sync-error" className="mb-3 flex items-center justify-between gap-3 rounded-xl border border-line px-3 py-2 text-xs text-muted">
+          <span>{inbox.error}</span>
+          {inbox.retry && <button type="button" onClick={() => { inbox.retry?.(); void loadPairs(true, true); }} className="shrink-0 font-semibold text-berry underline underline-offset-4">Retry</button>}
+        </p>
       )}
       {error && (
         <div role="alert" className="mb-3 flex items-center gap-3 rounded-xl border border-berry/30 bg-plum/20 px-3 py-2 text-sm text-fg">
@@ -410,7 +450,7 @@ export const SignalsView: React.FC<{
       )}
 
       {section === 'requests' ? (
-        <ConnectionRequestsPanel rev={inbox?.rev ?? 0} onChanged={() => void loadPairs(true)} onOpenConversation={openPair} onBlockMember={onBlockMember} />
+        <ConnectionRequestsPanel rev={inbox?.rev ?? 0} onChanged={() => void loadPairs(true, true)} onOpenConversation={openPair} onBlockMember={onBlockMember} />
       ) : loading ? (
         <InboxSkeleton />
       ) : !loadedOnce.current ? null : (
@@ -485,26 +525,31 @@ export const SignalsView: React.FC<{
                 {activePairs.map((pair) => {
                   const name = nameOf(pair.partner);
                   const unreadText = formatUnread(inbox?.unread[pair.id]);
+                  const latest = inbox?.last[pair.id];
                   return (
                     <li key={pair.id}>
                       <button
                         type="button"
                         onClick={() => openPair(pair.id)}
                         aria-label={unreadText ? `Open chat with ${name}, ${unreadText} unread` : `Open chat with ${name}`}
-                        className="-mx-2 flex min-h-16 w-[calc(100%+1rem)] items-center gap-3 rounded-2xl px-2 py-2.5 text-left transition-colors hover:bg-raised/60 active:bg-raised focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-berry/60"
+                        className={`-mx-2 flex min-h-16 w-[calc(100%+1rem)] items-center gap-3 rounded-2xl px-2 py-2.5 text-left transition-colors hover:bg-raised/60 active:bg-raised focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-berry/60 ${unreadText ? 'bg-berry/[0.07]' : ''}`}
                       >
                         <PartnerAvatar avatar={pair.partner?.avatar} seed={pair.id} />
                         <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5">
-                            <p className="truncate text-[length:calc(15px_*_var(--fs,1))] font-semibold leading-tight text-fg">{name}</p>
-                            {unreadText && (
-                              <span className="shrink-0 rounded-full bg-berry px-1.5 text-[length:calc(11px_*_var(--fs,1))] font-semibold leading-[18px] tabular-nums text-ink">
-                                {unreadText}
-                              </span>
-                            )}
-                          </div>
-                          <p className="mt-0.5 text-xs text-subtle">Since {formatShortDate(pair.createdAt)}</p>
+                          <p className="truncate text-[length:calc(15px_*_var(--fs,1))] font-semibold leading-tight text-fg">{name}</p>
+                          {latest ? (
+                            <p className={`mt-0.5 truncate text-xs ${unreadText ? 'font-medium text-fg/90' : 'text-subtle'}`}>
+                              {latest.mine && <span className="text-subtle">You: </span>}{latest.text}
+                            </p>
+                          ) : (
+                            <p className="mt-0.5 text-xs text-subtle">Since {formatShortDate(pair.createdAt)}</p>
+                          )}
                         </div>
+                        {unreadText && (
+                          <span data-testid="unread-badge" aria-hidden="true" className="flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-berry px-1.5 text-[length:calc(11px_*_var(--fs,1))] font-semibold leading-none tabular-nums text-ink">
+                            {unreadText}
+                          </span>
+                        )}
                       </button>
                     </li>
                   );

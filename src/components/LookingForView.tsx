@@ -1,11 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, Flag, MapPin, Pause, Pencil, Plus, ShieldAlert, SlidersHorizontal, Trash2, UserX } from 'lucide-react';
-import { MemberAvatar } from './ProfileNav.tsx';
+import { CheckCircle2, Flag, MapPin, Pause, Pencil, ShieldAlert, SlidersHorizontal, Trash2, UserX } from 'lucide-react';
+import { MemberAvatar, MemberName } from './ProfileNav.tsx';
 import { ChipScroller } from './ChipScroller.tsx';
 import { ConfirmDialog, Sheet } from './Sheet.tsx';
 import { FloatingAddButton } from './FloatingAddButton.tsx';
 import { LookingForBody } from './LookingForBody.tsx';
-import { SensitiveCover } from './SensitiveCover.tsx';
+import { StardustButton } from './StardustButton.tsx';
+import { useStardust } from '../hooks/useStardust.ts';
 import { ConnectionRequestSheet } from './ConnectionRequestSheet.tsx';
 import { LookingForComposer } from './LookingForComposer.tsx';
 import type { UserPreferences } from '../types.ts';
@@ -13,7 +14,7 @@ import { sanitizeMessageText } from '../utils/matching-logic.ts';
 import { formatRelativeTime } from '../utils/relativeTime.ts';
 import { isAdultBirthDate } from '../utils/ageEligibility.ts';
 import { PHILIPPINE_REGIONS_AND_LOCATIONS } from '../utils/philippines-locations.ts';
-import { NSFW_PREFERENCE_OPTIONS, type NsfwPreference } from '../utils/nsfwPreference.ts';
+import type { NsfwPreference } from '../utils/nsfwPreference.ts';
 import {
   activeFilterCount,
   applyLookingForFilters,
@@ -22,8 +23,6 @@ import {
   LOOKING_FOR_CATEGORIES,
   NO_FILTERS,
   popularTags,
-  postPresentation,
-  revealNeedsDialog,
   type LookingForFilters,
   type LookingForPost,
 } from '../utils/lookingFor.ts';
@@ -46,6 +45,13 @@ interface Props {
   onBlockMember?: (memberId: string) => void;
   /** Opens Signals → Requests, where sent requests are managed. */
   onViewRequests?: () => void;
+  /** Words carried over from the Community composer; opens the Looking For composer with them. */
+  startDraft?: { title: string; intro: string } | null;
+  onStartDraftUsed?: () => void;
+  /** The member chose Community inside the Looking For composer; its words come along. */
+  onSwitchToCommunity?: (draft: { title: string; content: string }) => void;
+  /** The shared COSMOS header's "New post" button: each increase opens the Looking For composer (same checks as any other opener). */
+  composeRequest?: number;
 }
 
 const fieldClass = 'w-full px-4 rounded-xl bg-ink border border-line text-base sm:text-sm text-fg placeholder:text-subtle focus:outline-none focus:border-berry';
@@ -56,17 +62,14 @@ const Badge: React.FC<{ children: React.ReactNode; tone?: 'nsfw' | 'soft' }> = (
   </span>
 );
 
-export const LookingForView: React.FC<Props> = ({ userPrefs, blockedPartnerIds, nsfwPreference, onOpenSettings, onBlockMember, onViewRequests }) => {
+export const LookingForView: React.FC<Props> = ({ userPrefs, blockedPartnerIds, onBlockMember, onViewRequests, startDraft, onStartDraftUsed, onSwitchToCommunity, composeRequest = 0 }) => {
   const [filters, setFilters] = useState<LookingForFilters>(NO_FILTERS);
   const [posts, setPosts] = useState<LookingForPost[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<'denied' | 'failed' | null>(null);
   const [uid, setUid] = useState<string | null>(null);
-  /** Posts the member has chosen to reveal in this visit. Never stored, never automatic. */
-  const [revealed, setRevealed] = useState<Set<string>>(() => new Set());
-  const [confirmReveal, setConfirmReveal] = useState<LookingForPost | null>(null);
   const [filtersOpen, setFiltersOpen] = useState(false);
-  const [composer, setComposer] = useState<{ editing: LookingForPost | null } | null>(null);
+  const [composer, setComposer] = useState<{ editing: LookingForPost | null; initial?: { title: string; intro: string } } | null>(null);
   const [requestPost, setRequestPost] = useState<LookingForPost | null>(null);
   const [reportPost, setReportPost] = useState<LookingForPost | null>(null);
   const [deletePost, setDeletePost] = useState<LookingForPost | null>(null);
@@ -133,14 +136,15 @@ export const LookingForView: React.FC<Props> = ({ userPrefs, blockedPartnerIds, 
 
   const visible = useMemo(() => applyLookingForFilters(posts, filters, blockedPartnerIds), [posts, filters, blockedPartnerIds]);
   const tags = useMemo(() => popularTags(posts), [posts]);
+  const stardust = useStardust('lookingFor', useMemo(() => visible.map((p) => p.id), [visible]));
+  useEffect(() => {
+    if (!stardust.error) return;
+    setToast({ text: stardust.error, ok: false });
+    stardust.clearError();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stardust.error]);
   const ownPostIds = useMemo(() => posts.filter((p) => p.authorId === uid).map((p) => p.id), [posts, uid]);
   const filterCount = activeFilterCount(filters);
-
-  const reveal = (post: LookingForPost) => {
-    if (nsfwPreference === 'hide') return;
-    if (revealNeedsDialog(nsfwPreference)) setConfirmReveal(post);
-    else setRevealed((prev) => new Set(prev).add(post.id));
-  };
 
   const doDelete = async () => {
     if (!deletePost || busy) return;
@@ -151,13 +155,27 @@ export const LookingForView: React.FC<Props> = ({ userPrefs, blockedPartnerIds, 
     setToast(ok ? { text: 'Post deleted.', ok: true } : { text: 'Couldn’t delete that. Please try again.', ok: false });
   };
 
-  const openComposer = (editing: LookingForPost | null) => {
+  const openComposer = (editing: LookingForPost | null, initial?: { title: string; intro: string }) => {
     if (!adult || userPrefs.profileComplete !== true) {
       setToast({ text: 'Save your profile with your birthday to post in Looking For.', ok: false });
       return;
     }
-    setComposer({ editing });
+    setComposer({ editing, initial });
   };
+  useEffect(() => {
+    if (!startDraft) return;
+    openComposer(null, startDraft);
+    onStartDraftUsed?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [startDraft]);
+
+  const handledCompose = useRef(composeRequest);
+  useEffect(() => {
+    if (composeRequest === handledCompose.current) return;
+    handledCompose.current = composeRequest;
+    if (composeRequest > 0) openComposer(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [composeRequest]);
 
   const setFilter = <K extends keyof LookingForFilters>(key: K, value: LookingForFilters[K]) => setFilters((f) => ({ ...f, [key]: value }));
 
@@ -175,10 +193,6 @@ export const LookingForView: React.FC<Props> = ({ userPrefs, blockedPartnerIds, 
         <button type="button" onClick={() => setFiltersOpen(true)} aria-label={filterCount ? `Filters, ${filterCount} on` : 'Filters'} className="chip shrink-0 !px-3">
           <SlidersHorizontal className="w-4 h-4" />
           {filterCount > 0 && <span className="text-berry font-semibold">{filterCount}</span>}
-        </button>
-        <button type="button" onClick={() => openComposer(null)} className="btn btn-primary btn-sm hidden sm:inline-flex shrink-0">
-          <Plus className="w-4 h-4" />
-          New post
         </button>
       </div>
 
@@ -209,21 +223,19 @@ export const LookingForView: React.FC<Props> = ({ userPrefs, blockedPartnerIds, 
         <div className="space-y-3">
           {visible.map((post) => {
             const mine = post.authorId === uid;
-            // Members always see their own posts open (so they can find, edit and delete them); the NSFW badge stays on.
-            const presentation = mine ? 'open' : postPresentation(post, nsfwPreference, revealed.has(post.id));
+            // Every post shows in full. An NSFW post is only labelled with its badge; there is no cover to reveal.
             return (
               <article key={post.id} className="scroll-mt-[calc(var(--header-h)+0.5rem)] rounded-3xl border border-line bg-gradient-to-b from-raised/60 to-surface p-4 sm:p-5">
                 <header className="flex items-center gap-2.5">
                   <MemberAvatar memberId={post.authorId} avatar={post.authorAvatar} seed={post.authorId || post.author} name={post.author} className="w-10 h-10" />
                   <div className="min-w-0 flex-1">
                     <p className="text-[length:calc(14px_*_var(--fs,1))] font-semibold text-fg truncate">
-                      {post.author} {post.authorPronouns && <span className="font-normal text-subtle">{post.authorPronouns}</span>}
+                      <MemberName memberId={post.authorId} name={post.author} className="inline-block max-w-[75%] truncate align-bottom" /> {post.authorPronouns && <span className="font-normal text-subtle">{post.authorPronouns}</span>}
                     </p>
                     <p className="mt-0.5 flex items-center gap-1.5 text-[length:calc(12px_*_var(--fs,1))] text-subtle min-w-0">
-                      {presentation !== 'open' && <Badge>{INTENTION_LABELS[post.intention]}</Badge>}
                       {post.requestsPaused && <span className="shrink-0 text-subtle">Paused</span>}
                       <span className="truncate">
-                        {presentation === 'open' && post.region && <><MapPin className="inline w-3 h-3 -mt-0.5" aria-hidden="true" /> {post.region} · </>}
+                        {post.region && <><MapPin className="inline w-3 h-3 -mt-0.5" aria-hidden="true" /> {post.region} · </>}
                         {formatRelativeTime(post.timestamp)}
                       </span>
                     </p>
@@ -252,22 +264,23 @@ export const LookingForView: React.FC<Props> = ({ userPrefs, blockedPartnerIds, 
                   </div>
                 </header>
 
-                {presentation === 'open' ? (
-                  <LookingForBody
-                    post={post}
-                    mine={mine}
-                    canCoverAgain={post.isNsfw && !mine && nsfwPreference !== 'hide'}
-                    onCoverAgain={() => setRevealed((prev) => { const next = new Set(prev); next.delete(post.id); return next; })}
-                    onRequest={() => setRequestPost(post)}
-                  />
-                ) : (
-                  <SensitiveCover
-                    contentWarning={post.contentWarning}
-                    blocked={presentation === 'blocked'}
-                    onReveal={() => reveal(post)}
-                    onOpenSettings={onOpenSettings}
-                  />
-                )}
+                <LookingForBody
+                  post={post}
+                  mine={mine}
+                  canCoverAgain={false}
+                  onCoverAgain={() => {}}
+                  onRequest={() => setRequestPost(post)}
+                  stardust={(
+                    <StardustButton
+                      variant="compact"
+                      count={stardust.countFor(post.id, post.stardustCount ?? 0)}
+                      given={Boolean(stardust.given[post.id])}
+                      pending={Boolean(stardust.pending[post.id])}
+                      own={mine}
+                      onToggle={() => void stardust.toggle(post.id, post.stardustCount ?? 0)}
+                    />
+                  )}
+                />
               </article>
             );
           })}
@@ -322,11 +335,11 @@ export const LookingForView: React.FC<Props> = ({ userPrefs, blockedPartnerIds, 
             <div>
               <p className="text-[length:calc(13px_*_var(--fs,1))] font-semibold text-fg mb-1.5">Mature posts</p>
               <div role="radiogroup" aria-label="Mature posts" className="grid grid-cols-2 gap-1 rounded-full border border-line bg-ink p-1">
-                {([['any', 'Follow my setting'], ['hide', 'Leave out']] as const).map(([id, label]) => (
+                {([['any', 'Show'], ['hide', 'Leave out']] as const).map(([id, label]) => (
                   <button key={id} type="button" role="radio" aria-checked={filters.mature === id} onClick={() => setFilter('mature', id)} className={`h-9 rounded-full text-[length:calc(13px_*_var(--fs,1))] font-semibold transition-colors cursor-pointer ${filters.mature === id ? 'bg-berry text-ink' : 'text-muted hover:text-fg'}`}>{label}</button>
                 ))}
               </div>
-              <p className="mt-1.5 text-[length:calc(12px_*_var(--fs,1))] text-subtle">Currently: {NSFW_PREFERENCE_OPTIONS.find((o) => o.id === nsfwPreference)?.label}. Change it in Settings.</p>
+              <p className="mt-1.5 text-[length:calc(12px_*_var(--fs,1))] text-subtle">Mature posts show in full with their NSFW badge. “Leave out” hides them from the board.</p>
             </div>
           </div>
         </Sheet>
@@ -336,6 +349,8 @@ export const LookingForView: React.FC<Props> = ({ userPrefs, blockedPartnerIds, 
         <LookingForComposer
           userPrefs={userPrefs}
           editing={composer.editing}
+          initial={composer.initial}
+          onSwitchToCommunity={onSwitchToCommunity ? (d) => { setComposer(null); onSwitchToCommunity(d); } : undefined}
           ownPostIds={ownPostIds}
           uid={uid}
           onClose={() => setComposer(null)}
@@ -349,16 +364,6 @@ export const LookingForView: React.FC<Props> = ({ userPrefs, blockedPartnerIds, 
       {requestPost && <ConnectionRequestSheet post={requestPost} onClose={() => setRequestPost(null)} onViewRequests={onViewRequests} />}
       {reportPost && <ReportSheet post={reportPost} onClose={() => setReportPost(null)} onDone={(ok) => { setReportPost(null); setToast(ok ? { text: 'Thanks. Our safety team will review this post.', ok: true } : { text: 'Couldn’t send your report. Please try again.', ok: false }); }} />}
 
-      {confirmReveal && (
-        <ConfirmDialog
-          title="Show sensitive content?"
-          message={confirmReveal.contentWarning ? `The author added a warning: “${confirmReveal.contentWarning}”. This post is marked NSFW. Only continue if you are comfortable.` : 'This post is marked NSFW and may contain mature themes. Only continue if you are comfortable.'}
-          confirmLabel="Show this post"
-          cancelLabel="Keep it hidden"
-          onCancel={() => setConfirmReveal(null)}
-          onConfirm={() => { setRevealed((prev) => new Set(prev).add(confirmReveal.id)); setConfirmReveal(null); }}
-        />
-      )}
       {deletePost && (
         <ConfirmDialog title="Delete this post?" message="Your post will be removed for everyone. This can’t be undone." confirmLabel={busy ? 'Deleting…' : 'Delete post'} tone="danger" busy={busy} onConfirm={doDelete} onCancel={() => { if (!busy) setDeletePost(null); }} />
       )}

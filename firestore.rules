@@ -87,9 +87,10 @@ service cloud.firestore {
       return ['open', 'reviewing', 'resolved', 'dismissed', 'done'];
     }
 
-    // Valid categories for community posts
+    // Categories a NEW community post may use. Posts written before Community and Looking For were separated keep
+    // 'general', 'vents', 'friends' and 'advice' and stay readable; they just cannot be created any more.
     function isValidCategory(cat) {
-      return cat in ['general', 'media', 'vents', 'friends', 'advice'];
+      return cat in ['events', 'media', 'talk', 'experiences'];
     }
 
     // ====================================================
@@ -113,11 +114,13 @@ service cloud.firestore {
       allow read: if isOwner(userId);
       // Only stamps of "now" can be written, so the clock can't be wound back.
       allow create, update: if isOwner(userId)
-        && request.resource.data.keys().hasOnly(['publicRoom', 'unsaid', 'suggestion', 'communityPost', 'communityReply', 'support', 'lookingForPost'])
+        && request.resource.data.keys().hasOnly(['publicRoom', 'unsaid', 'unsaidReply', 'suggestion', 'communityPost', 'communityReply', 'support', 'lookingForPost'])
         && (!('publicRoom' in request.resource.data.diff(resource == null ? {} : resource.data).affectedKeys())
             || request.resource.data.publicRoom == request.time)
         && (!('unsaid' in request.resource.data.diff(resource == null ? {} : resource.data).affectedKeys())
             || request.resource.data.unsaid == request.time)
+        && (!('unsaidReply' in request.resource.data.diff(resource == null ? {} : resource.data).affectedKeys())
+            || request.resource.data.unsaidReply == request.time)
         && (!('suggestion' in request.resource.data.diff(resource == null ? {} : resource.data).affectedKeys())
             || request.resource.data.suggestion == request.time)
         && (!('communityPost' in request.resource.data.diff(resource == null ? {} : resource.data).affectedKeys())
@@ -173,7 +176,11 @@ service cloud.firestore {
 
       allow update: if isOwner(userId)
         && hasNoPrivilegedFields()
-        && request.resource.data.createdAt == resource.data.createdAt
+        // createdAt is set once and never changed. An older record that never got one may receive it once, set to "now" (as the
+        // public profile does), instead of locking its owner out of every later save.
+        && ('createdAt' in resource.data
+            ? request.resource.data.createdAt == resource.data.createdAt
+            : (!('createdAt' in request.resource.data) || request.resource.data.createdAt == request.time))
         && request.resource.data.keys().hasOnly([
              'exactLocation', 'sexualOrientation', 'genderIdentity', 'genderExpression', 
              'preferredGenderExpressions', 'birthDate', 'blockedPartnerIds', 'createdAt', 'updatedAt'
@@ -187,6 +194,25 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // A profile background: an animated galaxy preset or the id of the member's own picture (the picture itself lives in R2, never here),
+    // with a position, a darkness and the member's animation switch. No background at all is the default look. Keep the preset ids in
+    // step with src/utils/profileBackground.ts and api/_background.js (a test checks that they match).
+    function backgroundPresetIds() {
+      return ['nebula-dreams', 'midnight-universe', 'stardust-bloom', 'aurora-galaxy', 'celestial-ocean', 'solar-eclipse', 'cosmic-dust', 'moonlight'];
+    }
+
+    function validBackground(b) {
+      return b is map
+        && b.keys().hasAll(['kind', 'x', 'y', 'dim', 'animate'])
+        && b.keys().hasOnly(['kind', 'preset', 'image', 'x', 'y', 'dim', 'animate'])
+        && b.x is int && b.x >= 0 && b.x <= 100
+        && b.y is int && b.y >= 0 && b.y <= 100
+        && b.dim is int && b.dim >= 0 && b.dim <= 80
+        && b.animate is bool
+        && ((b.kind == 'preset' && b.keys().hasAll(['preset']) && !('image' in b) && b.preset in backgroundPresetIds())
+            || (b.kind == 'image' && b.keys().hasAll(['image']) && !('preset' in b) && b.image is string && b.image.matches('^[a-f0-9]{16}$')));
+    }
+
     // Public Profile (displayName, pronouns, intention, region, topics)
     // READABLE BY ALL AUTHENTICATED USERS. WRITABLE ONLY BY OWNER.
     match /users/{userId}/public/profile {
@@ -198,7 +224,7 @@ service cloud.firestore {
         && request.resource.data.keys().hasOnly([
              'displayName', 'pronouns', 'intention', 'topics', 
              'region', 'showGenderExpressionOnProfile', 'showSexualOrientationOnProfile', 'showGenderIdentityOnProfile', 'showSogieOnProfile',
-             'showLocationOnProfile', 'showAgeOnProfile', 'avatar', 'aboutMe', 'myVibe', 'personalStyle', 'sexualOrientation', 'genderIdentity', 'genderExpression', 'profileComplete', 'createdAt', 'updatedAt'
+             'showLocationOnProfile', 'showAgeOnProfile', 'avatar', 'aboutMe', 'myVibe', 'personalStyle', 'sexualOrientation', 'genderIdentity', 'genderExpression', 'profileComplete', 'background', 'createdAt', 'updatedAt'
            ])
         // createdAt marks when someone joined: set once to "now", then never changed.
         && (resource != null && 'createdAt' in resource.data
@@ -228,6 +254,7 @@ service cloud.firestore {
         && (!('genderExpression' in request.resource.data) || (request.resource.data.genderExpression is list && request.resource.data.genderExpression.size() <= 2))
         && (!('profileComplete' in request.resource.data) || request.resource.data.profileComplete is bool)
         && (!('showAgeOnProfile' in request.resource.data) || request.resource.data.showAgeOnProfile is bool)
+        && (!('background' in request.resource.data) || validBackground(request.resource.data.background))
         && request.resource.data.updatedAt is timestamp;
 
       allow delete: if false;
@@ -305,6 +332,86 @@ service cloud.firestore {
         && (!(request.auth.uid in after) || after[request.auth.uid] == request.time);
     }
 
+    // Comfort Cards in Seek chat: a card message carries kind 'card', the card's id and, as its text, that card's approved question.
+    // The rules hold the list, so nobody can send a card with words of their own. Keep it identical to COMFORT_CARDS in
+    // api/_cards.js and src/utils/comfortCards.ts (a test checks that).
+    function comfortCardQuestions() {
+      return {
+        "soft-01": "What is something small that made you smile today?",
+        "soft-02": "What is your favorite way to spend a slow, cozy evening?",
+        "soft-03": "What song makes you feel instantly warm?",
+        "soft-04": "What is a comfort food that feels like a hug?",
+        "soft-05": "What is the nicest compliment you have ever received?",
+        "soft-06": "What does your perfect lazy Sunday look like?",
+        "soft-07": "Which little everyday thing are you most grateful for lately?",
+        "soft-08": "What is a scent that takes you somewhere happy?",
+        "soft-09": "If you could send a warm hug to anyone right now, who would it be?",
+        "soft-10": "What is your favorite kind of weather, and why?",
+        "soft-11": "What small ritual makes your mornings better?",
+        "soft-12": "What is something kind someone did for you that you still remember?",
+        "know-01": "What are three things you could talk about for hours?",
+        "know-02": "What is something you are really proud of that you rarely mention?",
+        "know-03": "What do people usually get wrong about you at first?",
+        "know-04": "What is a skill you would love to learn this year?",
+        "know-05": "Are you a morning person, a night owl, or somewhere in between?",
+        "know-06": "What was your favorite thing to do as a kid?",
+        "know-07": "What is a hobby that makes you lose track of time?",
+        "know-08": "Which book, show or game do you recommend to everyone?",
+        "know-09": "What is a place you would love to visit one day?",
+        "know-10": "What does a really good day look like for you?",
+        "know-11": "What is something on your bucket list?",
+        "know-12": "What are you looking forward to right now?",
+        "deep-01": "What is something you have outgrown that you are glad to leave behind?",
+        "deep-02": "When do you feel most like yourself?",
+        "deep-03": "What is something you are still learning to accept about yourself?",
+        "deep-04": "What is a lesson that took you a long time to learn?",
+        "deep-05": "What does feeling safe with someone mean to you?",
+        "deep-06": "What is a fear you have faced, even a little?",
+        "deep-07": "What would you tell your younger self if you could?",
+        "deep-08": "What does home mean to you?",
+        "deep-09": "What is something you wish more people asked you about?",
+        "deep-10": "How have you changed in the last few years?",
+        "deep-11": "What makes a friendship feel real to you?",
+        "deep-12": "What is one thing you hope never changes about you?",
+        "love-01": "What does a love that feels safe and calm look like to you?",
+        "love-02": "What is your idea of a perfect low-key date?",
+        "love-03": "What is a green flag you always look for?",
+        "love-04": "What is the smallest gesture that makes you feel cared for?",
+        "love-05": "What do you love most about sapphic stories, songs or films?",
+        "love-06": "How do you like to show someone you care?",
+        "love-07": "What is your love language, and how did you find out?",
+        "love-08": "What is something you want more of in your relationships?",
+        "love-09": "What is a sweet memory of connecting with another woman?",
+        "love-10": "What makes a connection feel like it could grow into something?",
+        "love-11": "What does being seen and accepted by someone mean to you?",
+        "love-12": "What is your favorite thing about the sapphic community?",
+        "fun-01": "If your life had a theme song, what would it be?",
+        "fun-02": "What is your most harmless unpopular opinion?",
+        "fun-03": "Which fictional character do you secretly relate to?",
+        "fun-04": "If you could have any superpower for a day, what would you pick?",
+        "fun-05": "What is the most oddly specific thing that comforts you?",
+        "fun-06": "What is your go-to karaoke song?",
+        "fun-07": "Would you rather live by the sea or in the mountains?",
+        "fun-08": "What is your current little obsession?",
+        "fun-09": "What would your dream pet be called?",
+        "fun-10": "If you opened a cafe, what would it be called and what would be on the menu?",
+        "fun-11": "What is the best piece of random advice you have ever got?",
+        "fun-12": "If you could instantly master one thing, what would it be?",
+        "comfort-01": "What do you do when everything feels like too much?",
+        "comfort-02": "What is one thing that always helps you feel calmer?",
+        "comfort-03": "What is something you are working through right now, if you want to share?",
+        "comfort-04": "What would feel like a kind thing to hear today?",
+        "comfort-05": "What is one thing you are proud of yourself for this week?",
+        "comfort-06": "Who or what makes you feel less alone?",
+        "comfort-07": "What is a gentle thing you can do for yourself today?",
+        "comfort-08": "What helps you through a tough day?",
+        "comfort-09": "What is something you need less of in your life right now?",
+        "comfort-10": "What is one small win you could celebrate today?",
+        "comfort-11": "What is something you forgive yourself for?",
+        "comfort-12": "What would you like someone to remind you of right now?"
+      };
+    }
+
     match /conversations/{convId} {
       // Admins can count conversations, but never read their messages.
       allow read: if isAuthenticated() && (request.auth.uid in resource.data.participants || isAdmin());
@@ -343,8 +450,14 @@ service cloud.firestore {
           && isEligibleMember(request.auth.uid)
           && !isSuspended()
           && request.resource.data.keys().hasAll(['senderId', 'text', 'timestamp'])
-          && request.resource.data.keys().hasOnly(['senderId', 'text', 'timestamp', 'replyTo'])
+          && request.resource.data.keys().hasOnly(['senderId', 'text', 'timestamp', 'replyTo', 'kind', 'cardId'])
           && request.resource.data.senderId == request.auth.uid
+          // A Comfort Card: kind 'card', a card id on the list, and exactly that card's question as the text. Nothing else carries them.
+          && (!('kind' in request.resource.data)
+              || (request.resource.data.kind == 'card'
+                  && request.resource.data.keys().hasAll(['cardId'])
+                  && comfortCardQuestions().get(request.resource.data.cardId, null) == request.resource.data.text))
+          && (!('cardId' in request.resource.data) || request.resource.data.get('kind', null) == 'card')
           && (!('replyTo' in request.resource.data) || isValidReplyQuote(request.resource.data.replyTo))
           && request.resource.data.text is string
           && request.resource.data.text.size() >= 1
@@ -521,18 +634,8 @@ service cloud.firestore {
         && slowMode('communityPost', 30)
         && !isSuspended();
 
-      // Like: +1 with a new likes/{uid} doc. Unlike: -1 while removing it.
-      allow update: if isAuthenticated()
-        && isEligibleMember(request.auth.uid)
-        && !isSuspended()
-        && counterMoves('likes', 1)
-        && !exists(/databases/$(database)/documents/community_posts/$(postId)/likes/$(request.auth.uid))
-        && existsAfter(/databases/$(database)/documents/community_posts/$(postId)/likes/$(request.auth.uid));
-      allow update: if isAuthenticated()
-        && isEligibleMember(request.auth.uid)
-        && counterMoves('likes', -1)
-        && exists(/databases/$(database)/documents/community_posts/$(postId)/likes/$(request.auth.uid))
-        && !existsAfter(/databases/$(database)/documents/community_posts/$(postId)/likes/$(request.auth.uid));
+      // Appreciation is Stardust (stardustCount and the stardust/{uid} docs), written only by /api/stardust with the Admin SDK.
+      // No client update may touch stardustCount: every rule below moves exactly one named counter (counterMoves).
       // Reply: +1, written in the same batch as the reply (checked on the reply doc).
       allow update: if isAuthenticated() && isEligibleMember(request.auth.uid) && !isSuspended() && counterMoves('replyCount', 1) && slowMode('communityReply', 5);
       // Admin removing a reply: -1.
@@ -540,20 +643,20 @@ service cloud.firestore {
 
       allow delete: if isAuthenticated() && (request.auth.uid == resource.data.authorId || isAdmin());
 
+      // Legacy likes: kept as history after the move to Stardust (scripts/migrate-stardust.mjs reads them). Nobody can add or
+      // remove one any more; admins can still clear them once the post is gone.
       match /likes/{userId} {
-        // Admins can list likes only so they can clear them once a post is gone (below).
         allow read: if isOwner(userId) || isAdmin();
         allow delete: if isAdmin() && !exists(postPath(postId));
-        allow create: if isOwner(userId)
-          && isEligibleMember(request.auth.uid)
-          && !isSuspended()
-          && request.resource.data.keys().hasOnly(['createdAt'])
-          && request.resource.data.createdAt == request.time
-          && getAfter(postPath(postId)).data.likes == get(postPath(postId)).data.likes + 1;
-        allow delete: if isOwner(userId)
-          && isEligibleMember(request.auth.uid)
-          && getAfter(postPath(postId)).data.likes == get(postPath(postId)).data.likes - 1;
-        allow update: if false;
+        allow create, update: if false;
+      }
+
+      // Stardust reactions: server-written only. A member can read their own; admins can read and, once the post is gone,
+      // clear them. Who gave Stardust is never visible to other members.
+      match /stardust/{userId} {
+        allow read: if isOwner(userId) || isAdmin();
+        allow delete: if isAdmin() && !exists(postPath(postId));
+        allow create, update: if false;
       }
 
       match /replies/{replyId} {
@@ -581,12 +684,12 @@ service cloud.firestore {
     // ====================================================
     // Kept apart from community_posts. Only adult members with a saved profile can read or write here, checked
     // from the private birthday (never from anything the client sends). A post's id is "{uid}_{intention}", so a
-    // member has at most one post per intention (five in total) and posting again edits that one. An age shown on a
+    // member has at most one post per intention and posting again edits that one. An age shown on a
     // post must match the private birthday. Contacting the author goes through Signals (api/signals.js), which
     // re-checks age, blocks and suspensions on the server.
 
     function lookingForIntentions() {
-      return ['dating', 'friendship', 'talk', 'gaming', 'open', 'nsfw'];
+      return ['dating', 'friendship', 'talk', 'gaming', 'open', 'nsfw', 'activity', 'travel'];
     }
 
     function lookingForPath(postId) {
@@ -656,7 +759,9 @@ service cloud.firestore {
         && isEligibleMember(request.auth.uid)
         && !isSuspended()
         && request.resource.data.keys().hasAll(['authorId', 'authorName', 'authorPronouns', 'title', 'intro', 'lookingFor', 'intention', 'tags', 'isNsfw', 'contentWarning', 'timestamp', 'updatedAt'])
-        && request.resource.data.keys().hasOnly(['authorId', 'authorName', 'authorPronouns', 'authorAvatar', 'title', 'intro', 'lookingFor', 'intention', 'age', 'flair', 'seekAgeMin', 'seekAgeMax', 'region', 'tags', 'isNsfw', 'contentWarning', 'requestsPaused', 'timestamp', 'updatedAt'])
+        // stardustCount is server-managed: it may be present on the post (so an edit still passes), but an edit can never change it.
+        && request.resource.data.keys().hasOnly(['authorId', 'authorName', 'authorPronouns', 'authorAvatar', 'title', 'intro', 'lookingFor', 'intention', 'age', 'flair', 'seekAgeMin', 'seekAgeMax', 'region', 'tags', 'isNsfw', 'contentWarning', 'requestsPaused', 'timestamp', 'updatedAt', 'stardustCount'])
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['stardustCount'])
         // An edit must carry an age and a flair; a post from before flairs can still be paused or resumed as it is.
         && (('age' in request.resource.data && 'flair' in request.resource.data)
             || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['requestsPaused', 'updatedAt']))
@@ -670,6 +775,23 @@ service cloud.firestore {
         && validLookingForBody(request.resource.data);
 
       allow delete: if isAuthenticated() && (request.auth.uid == resource.data.authorId || isAdmin());
+
+      // Stardust reactions: same shape and rules as on community posts. Written only by /api/stardust.
+      match /stardust/{userId} {
+        allow read: if isOwner(userId) || isAdmin();
+        allow delete: if isAdmin() && !exists(/databases/$(database)/documents/looking_for_posts/$(postId));
+        allow create, update: if false;
+      }
+    }
+
+    // ====================================================
+    // 4b. STARDUST TOTALS (SERVER-MANAGED)
+    // ====================================================
+    // One document per author: their single Stardust total across Community and Looking For posts. It shows on public profiles,
+    // so any signed-in member can read it; only /api/stardust (Admin SDK) and the migration script ever write it.
+    match /stardust_totals/{authorId} {
+      allow read: if isAuthenticated();
+      allow write: if false;
     }
 
     // ====================================================
@@ -713,6 +835,21 @@ service cloud.firestore {
       allow update: if isAdminStatusChange(reportStatuses());
     }
 
+    // An admin lets a member whose birthday locked them out (an age-review report) try the birthday step once more. It only
+    // brings the form back: access still depends on a saved adult birthday (isAgeEligible), which the member's own device
+    // writes and the rules check. The member consumes the clearance (deletes it) the moment it is used, so one clearance is
+    // one retry. Nobody lists them.
+    match /age_review_clearances/{userId} {
+      allow get: if isOwner(userId) || isAdmin();
+      allow create: if isAdmin()
+        && request.resource.data.keys().hasAll(['clearedBy', 'clearedAt'])
+        && request.resource.data.keys().hasOnly(['clearedBy', 'clearedAt', 'reportId'])
+        && request.resource.data.clearedBy == request.auth.uid
+        && request.resource.data.clearedAt == request.time
+        && (!('reportId' in request.resource.data) || (request.resource.data.reportId is string && request.resource.data.reportId.size() <= 128));
+      allow delete: if isOwner(userId) || isAdmin();
+    }
+
     // ====================================================
     // 5b. ECHOES / UNSAID WALL (anonymous; stays until the author deletes it or moderation removes it)
     // ====================================================
@@ -734,14 +871,57 @@ service cloud.firestore {
         && request.resource.data[field] == resource.data.get(field, 0) + 1;
     }
 
+    // The eight Echoes categories (Release: confession, vent, unsent. Connect: advice, thoughts. Uplift: wins, gratitude,
+    // daydreams). Keep in step with UNSAID_KINDS in src/utils/echoKinds.ts; a test checks that they match.
+    function unsaidKinds() {
+      return ['confession', 'vent', 'unsent', 'advice', 'thoughts', 'wins', 'gratitude', 'daydreams'];
+    }
+
+    // Replies exist ONLY for Need Advice, Random Thoughts and the three Uplift categories. Confession, Vent and Unsent Letters
+    // are reactions only: no rule below lets a reply, or a reply counter, exist on them, whatever the app shows.
+    function unsaidReplyKinds() {
+      return ['advice', 'thoughts', 'wins', 'gratitude', 'daydreams'];
+    }
+
+    // Optional mood tags on an Echo (metadata, not categories). Keep in step with MOODS in src/utils/echoMoods.ts.
+    function unsaidMoods() {
+      return ['vulnerable', 'melancholic', 'overwhelmed', 'healing', 'lonely', 'reflective', 'hopeful', 'happy', 'grateful', 'growing', 'loved', 'proud',
+              'in-love', 'crushing', 'missing-someone', 'dreaming', 'connected', 'longing', 'daydreaming', 'confused', 'silly', 'chill', 'excited', 'feeling-myself'];
+    }
+
+    function unsaidReplyPath(postId, replyId) {
+      return /databases/$(database)/documents/unsaid/$(postId)/replies/$(replyId);
+    }
+
+    // Who wrote a reply, readable only by that member. The reply itself carries no author, like a post.
+    function unsaidReplyOwnerPath(replyId) {
+      return /databases/$(database)/documents/unsaid_reply_owners/$(replyId);
+    }
+
+    // A reply id is a Firestore auto id (letters, digits, - and _).
+    function validReplyId(id) {
+      return id is string && id.matches('^[A-Za-z0-9_-]{8,64}$');
+    }
+
     match /unsaid/{postId} {
       allow read: if isAuthenticated();
 
       allow create: if isAuthenticated()
         && isEligibleMember(request.auth.uid)
         && request.resource.data.keys().hasAll(['kind', 'text', 'createdAt', 'hugs', 'same', 'flags'])
-        && request.resource.data.keys().hasOnly(['kind', 'text', 'createdAt', 'expiresAt', 'hugs', 'same', 'flags'])
-        && request.resource.data.kind in ['vent', 'confession']
+        && request.resource.data.keys().hasOnly(['kind', 'text', 'createdAt', 'expiresAt', 'hugs', 'same', 'flags', 'replyCount', 'moodTags'])
+        && request.resource.data.kind in unsaidKinds()
+        // Only a category that takes replies may carry a reply counter, and it starts at zero.
+        && (!('replyCount' in request.resource.data)
+            || (request.resource.data.replyCount == 0 && request.resource.data.kind in unsaidReplyKinds()))
+        // Mood tags are optional: one or two, all from the approved list, never the same one twice.
+        && (!('moodTags' in request.resource.data)
+            || (request.resource.data.moodTags is list
+                && request.resource.data.moodTags.size() >= 1
+                && request.resource.data.moodTags.size() <= 2
+                && request.resource.data.moodTags.hasOnly(unsaidMoods())
+                && (request.resource.data.moodTags.size() == 1
+                    || request.resource.data.moodTags[0] != request.resource.data.moodTags[1])))
         && request.resource.data.text is string
         && request.resource.data.text.size() >= 1
         && request.resource.data.text.size() <= 500
@@ -782,8 +962,63 @@ service cloud.firestore {
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['flags'])
         && request.resource.data.flags == 0;
 
+      // A reply (Need Advice and Uplift only): replyCount +1, in the same batch as the reply itself, its private owner record and
+      // the member's slow-mode stamp. `lastReply` names the reply, so the counter cannot move without a real, new reply.
+      allow update: if isAuthenticated()
+        && isEligibleMember(request.auth.uid)
+        && !isSuspended()
+        && resource.data.kind in unsaidReplyKinds()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['replyCount', 'lastReply'])
+        && request.resource.data.replyCount == resource.data.get('replyCount', 0) + 1
+        && validReplyId(request.resource.data.lastReply)
+        && !exists(unsaidReplyPath(postId, request.resource.data.lastReply))
+        && existsAfter(unsaidReplyPath(postId, request.resource.data.lastReply))
+        && getAfter(unsaidReplyOwnerPath(request.resource.data.lastReply)).data.authorId == request.auth.uid
+        && slowMode('unsaidReply', 5);
+
+      // Taking a reply back: replyCount -1, in the same batch that deletes that reply and its owner record. Only the member who
+      // wrote it (the owner record says so) can do this, or a moderator.
+      allow update: if isAuthenticated()
+        && resource.data.kind in unsaidReplyKinds()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['replyCount', 'lastReply'])
+        && resource.data.get('replyCount', 0) > 0
+        && request.resource.data.replyCount == resource.data.get('replyCount', 0) - 1
+        && validReplyId(request.resource.data.lastReply)
+        && exists(unsaidReplyPath(postId, request.resource.data.lastReply))
+        && !existsAfter(unsaidReplyPath(postId, request.resource.data.lastReply))
+        && (isAdmin()
+            || (get(unsaidReplyOwnerPath(request.resource.data.lastReply)).data.authorId == request.auth.uid
+                && !existsAfter(unsaidReplyOwnerPath(request.resource.data.lastReply))));
+
       allow delete: if isAuthenticated()
         && (get(unsaidOwnerPath(postId)).data.authorId == request.auth.uid || isAdmin());
+
+      // Replies: Need Advice and the Uplift categories only. Anyone signed in can read them; each one is anonymous.
+      match /replies/{replyId} {
+        allow read: if isAuthenticated();
+
+        // Created only together with the post's counter going up by one (checked by the post rule above, which also requires an
+        // adult member who is not suspended and the slow-mode stamp), so everything a reply needs is enforced there and here.
+        allow create: if isAuthenticated()
+          && validReplyId(replyId)
+          && get(unsaidPath(postId)).data.kind in unsaidReplyKinds()
+          && request.resource.data.keys().hasAll(['text', 'createdAt'])
+          && request.resource.data.keys().hasOnly(['text', 'createdAt'])
+          && request.resource.data.text is string
+          && request.resource.data.text.size() >= 1
+          && request.resource.data.text.size() <= 300
+          && request.resource.data.createdAt == request.time
+          && getAfter(unsaidPath(postId)).data.get('replyCount', 0) == get(unsaidPath(postId)).data.get('replyCount', 0) + 1
+          && getAfter(unsaidPath(postId)).data.lastReply == replyId
+          && getAfter(unsaidReplyOwnerPath(replyId)).data.authorId == request.auth.uid;
+
+        // Deleted only together with the counter going down by one (whose rule says who may: the author of the reply, or a moderator).
+        allow delete: if isAuthenticated()
+          && getAfter(unsaidPath(postId)).data.get('replyCount', 0) == get(unsaidPath(postId)).data.get('replyCount', 0) - 1
+          && getAfter(unsaidPath(postId)).data.lastReply == replyId;
+
+        allow update: if false;
+      }
 
       match /reactions/{userId} {
         allow read: if isOwner(userId);
@@ -811,10 +1046,14 @@ service cloud.firestore {
     match /unsaid_owners/{postId} {
       allow read: if isAuthenticated() && resource.data.authorId == request.auth.uid;
 
-      // Only for a brand-new post, created in the same batch.
+      // Only for a brand-new post, created in the same batch. A post that takes replies also records its kind (which must be the
+      // post's own) and a "replies seen" counter at zero; that is how its author is told about new replies, privately.
       allow create: if isAuthenticated()
-        && request.resource.data.keys().hasOnly(['authorId'])
+        && request.resource.data.keys().hasAll(['authorId'])
+        && request.resource.data.keys().hasOnly(['authorId', 'kind', 'seenReplies'])
         && request.resource.data.authorId == request.auth.uid
+        && (!('kind' in request.resource.data) || request.resource.data.kind == getAfter(unsaidPath(postId)).data.kind)
+        && (!('seenReplies' in request.resource.data) || request.resource.data.seenReplies == 0)
         && !exists(unsaidPath(postId))
         && existsAfter(unsaidPath(postId));
 
@@ -822,7 +1061,105 @@ service cloud.firestore {
       allow delete: if isAuthenticated()
         && (resource.data.authorId == request.auth.uid || isAdmin())
         && !existsAfter(unsaidPath(postId));
+
+      // The author marking replies as seen. Nothing else about the record can change, and it cannot exceed the real count.
+      allow update: if isAuthenticated()
+        && resource.data.authorId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['seenReplies'])
+        && request.resource.data.seenReplies is int
+        && request.resource.data.seenReplies >= 0
+        && request.resource.data.seenReplies <= get(unsaidPath(postId)).data.get('replyCount', 0);
+    }
+
+    // Who wrote each reply, private to that member, exactly like unsaid_owners for posts. Not even the post's author can read it,
+    // so a reply can never be traced to a person. Created with its reply, deleted with it.
+    match /unsaid_reply_owners/{replyId} {
+      allow read: if isAuthenticated() && resource.data.authorId == request.auth.uid;
+
+      allow create: if isAuthenticated()
+        && request.resource.data.keys().hasAll(['authorId', 'postId'])
+        && request.resource.data.keys().hasOnly(['authorId', 'postId'])
+        && request.resource.data.authorId == request.auth.uid
+        && request.resource.data.postId is string
+        && validReplyId(replyId)
+        && !exists(unsaidReplyOwnerPath(replyId))
+        && existsAfter(unsaidReplyPath(request.resource.data.postId, replyId));
+
+      // A moderator can clean the record up when removing a reply, but still cannot read it.
+      allow delete: if isAuthenticated()
+        && (resource.data.authorId == request.auth.uid || isAdmin())
+        && !existsAfter(unsaidReplyPath(resource.data.postId, replyId));
+
       allow update: if false;
+    }
+
+    // ====================================================
+    // 5c. ECHO NOTIFICATIONS (private to the author of an Echo)
+    // ====================================================
+    // echo_notifications/{uid}            the member's two on/off settings (replies, milestones).
+    // echo_notifications/{uid}/items/{id} one notification each. Only that member can read them, and only that member's own
+    // device creates them (it is the one device that knows which Echoes are theirs): each is checked against the real data, so
+    // it cannot be made up. Its id comes from the event, so one event can only ever have one notification. Nothing in it names
+    // a replier or a reactor. Not deletable, which also keeps an event from being announced twice.
+
+    function reactionTotalOf(p) {
+      return p.get('hugs', 0) + p.get('same', 0) + p.get('felt', 0) + p.get('strong', 0) + p.get('proud', 0) + p.get('cry', 0);
+    }
+
+    match /echo_notifications/{userId} {
+      allow read: if isOwner(userId);
+      allow create, update: if isOwner(userId)
+        && request.resource.data.keys().hasAll(['replies', 'milestones'])
+        && request.resource.data.keys().hasOnly(['replies', 'milestones'])
+        && request.resource.data.replies is bool
+        && request.resource.data.milestones is bool;
+
+      match /items/{notificationId} {
+        allow read: if isOwner(userId);
+
+        allow create: if isOwner(userId)
+          && isEligibleMember(userId)
+          && request.resource.data.keys().hasAll(['type', 'postId', 'kind', 'createdAt', 'read'])
+          && request.resource.data.keys().hasOnly(['type', 'postId', 'kind', 'replyId', 'preview', 'eventAt', 'threshold', 'createdAt', 'read'])
+          && request.resource.data.read == false
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.postId is string
+          && request.resource.data.postId.matches('^[A-Za-z0-9_-]{1,64}$')
+          // It is about one of the writer's own Echoes, and says that Echo's real category.
+          && exists(unsaidPath(request.resource.data.postId))
+          && get(unsaidOwnerPath(request.resource.data.postId)).data.authorId == userId
+          && request.resource.data.kind == get(unsaidPath(request.resource.data.postId)).data.kind
+          && (
+            // A reply: only on a category that takes replies, a reply that exists, not one the writer wrote themselves.
+            (request.resource.data.type == 'reply'
+              && request.resource.data.keys().hasAll(['replyId', 'preview', 'eventAt'])
+              && !('threshold' in request.resource.data)
+              && request.resource.data.kind in unsaidReplyKinds()
+              && validReplyId(request.resource.data.replyId)
+              && notificationId == 'reply_' + request.resource.data.replyId
+              && exists(unsaidReplyPath(request.resource.data.postId, request.resource.data.replyId))
+              && get(unsaidReplyPath(request.resource.data.postId, request.resource.data.replyId)).data.createdAt == request.resource.data.eventAt
+              && get(unsaidReplyOwnerPath(request.resource.data.replyId)).data.authorId != userId
+              && request.resource.data.preview is string
+              && request.resource.data.preview.size() <= 90)
+            // A milestone: total reactions really have reached 10, 25, 50 or 100.
+            || (request.resource.data.type == 'milestone'
+              && request.resource.data.keys().hasAll(['threshold'])
+              && !('replyId' in request.resource.data)
+              && !('preview' in request.resource.data)
+              && !('eventAt' in request.resource.data)
+              && request.resource.data.threshold in [10, 25, 50, 100]
+              && notificationId == 'milestone_' + request.resource.data.postId + '_' + string(request.resource.data.threshold)
+              && reactionTotalOf(get(unsaidPath(request.resource.data.postId)).data) >= request.resource.data.threshold)
+          );
+
+        // Reading one: only the read flag, only to true.
+        allow update: if isOwner(userId)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read'])
+          && request.resource.data.read == true;
+
+        allow delete: if false;
+      }
     }
 
     // ====================================================
@@ -854,7 +1191,9 @@ service cloud.firestore {
 
     function supportSummaryValid() {
       let d = request.resource.data;
-      return d.keys().hasOnly(['displayName', 'avatar', 'lastMessage', 'lastFrom', 'updatedAt', 'unreadForTeam', 'unreadForUser'])
+      return d.keys().hasOnly(['displayName', 'avatar', 'lastMessage', 'lastFrom', 'updatedAt', 'unreadForTeam', 'unreadForUser', 'teamMessageCount', 'readTeamCount'])
+        && (!('teamMessageCount' in d) || d.teamMessageCount is int)
+        && (!('readTeamCount' in d) || d.readTeamCount is int)
         && d.lastMessage is string && d.lastMessage.size() <= 140
         && (!('displayName' in d) || (d.displayName is string && d.displayName.size() <= 30))
         && (!('avatar' in d) || (d.avatar is string && d.avatar.size() <= 24));
@@ -874,16 +1213,25 @@ service cloud.firestore {
         && request.resource.data.unreadForTeam == true
         && request.resource.data.updatedAt == request.time
         && !('unreadForUser' in supportChanged())
+        && !('teamMessageCount' in supportChanged())
+        && !('readTeamCount' in supportChanged())
         && slowMode('support', 2);
 
-      // Member opens the chat: clear their unread flag only.
+      // Member opens the chat: clear their unread flag and record how many team replies they have read. The read count can only
+      // move forward and never past the number of replies that exist, so it cannot hide a reply that has not arrived yet.
       allow update: if isOwner(userId)
-        && supportChanged().hasOnly(['unreadForUser'])
-        && request.resource.data.unreadForUser == false;
+        && supportChanged().hasOnly(['unreadForUser', 'readTeamCount'])
+        && request.resource.data.unreadForUser == false
+        && (!('readTeamCount' in supportChanged())
+            || (request.resource.data.readTeamCount is int
+                && request.resource.data.readTeamCount >= resource.data.get('readTeamCount', 0)
+                && request.resource.data.readTeamCount <= resource.data.get('teamMessageCount', 0)));
 
       // Team replies, or opens the thread (clears the team's unread flag only).
       allow update: if isAdmin() && supportSummaryValid() && (
-        (supportChanged().hasOnly(['lastMessage', 'lastFrom', 'updatedAt', 'unreadForUser', 'unreadForTeam'])
+        (supportChanged().hasOnly(['lastMessage', 'lastFrom', 'updatedAt', 'unreadForUser', 'unreadForTeam', 'teamMessageCount'])
+          && (!('teamMessageCount' in supportChanged())
+              || request.resource.data.teamMessageCount == resource.data.get('teamMessageCount', 0) + 1)
           && request.resource.data.lastFrom == 'team'
           && request.resource.data.unreadForUser == true
           && request.resource.data.updatedAt == request.time)
@@ -1051,6 +1399,22 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // Two Truths and a Lie answers (which statement is the lie). Server-only, so the answer cannot be read before the guess.
+    match /signalsPairs/{pairId}/gameSecrets/{gameId} {
+      allow read, write: if false;
+    }
+
+    // Current Vibe (a temporary 24-hour mood status). Written and read only by the Signals API (Admin SDK), which checks who may see it
+    // and whether it has expired on every read. No client can read or write one, so a hidden or expired vibe cannot be fetched directly.
+    match /currentVibes/{userId} {
+      allow read, write: if false;
+    }
+
+    // Which uploaded profile-background pictures a member has stored (so the unused ones can be removed). Server-only.
+    match /profileBackgroundImages/{userId} {
+      allow read, write: if false;
+    }
+
     match /signalsIdempotency/{requestId} {
       allow read, write: if false;
     }
@@ -1076,8 +1440,26 @@ service cloud.firestore {
     match /ageAudit/{entryId} {
       allow read, write: if false;
     }
+    // Under-18 birthday attempts and the correction history (original and previous birthdays, counts). Only the Admin SDK in
+    // api/age.js reads or writes them; no client, member or admin, can touch them directly.
+    match /ageAttempts/{userId} {
+      allow read, write: if false;
+    }
+    match /ageRecords/{userId} {
+      allow read, write: if false;
+    }
 
     match /signalsRateLimits/{userId} {
+      allow read, write: if false;
+    }
+
+    // ATLAS memories (api/atlas.js). Only the Admin SDK reads or writes them: who may see a memory (private, connections, public, blocks)
+    // is decided on the server, and the stored location is already rounded to a ~1 km grid. Clients get no access at all.
+    match /atlasMemories/{memoryId} {
+      allow read, write: if false;
+    }
+    // The audit trail of an administrator removing a memory (keeps the real owner id). Server-only as well.
+    match /atlasModerationLog/{entryId} {
       allow read, write: if false;
     }
 

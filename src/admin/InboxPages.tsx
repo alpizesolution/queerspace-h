@@ -4,6 +4,8 @@ import { deleteInboxItem, loadDisplayName, removeUnsaid, setInboxStatus } from '
 import type { AdminReport, AdminSuggestion, ReportStatus, SuggestionStatus } from '../services/adminInboxService.ts';
 import { loadSuspensions, type Suspension } from '../services/suspensionService.ts';
 import { needsCrisisSupport } from '../services/unsaidService.ts';
+import { grantAgeReviewClearance } from '../services/ageReviewService.ts';
+import { getReviewStates, type ReviewState } from '../services/birthdayCorrectionService.ts';
 import { isAgeReview } from '../utils/ageReview.ts';
 import { AgeReviewHelp, AgeReviewTag } from './AgeReviewMarks.tsx';
 import { BanMemberModal, type ModerationOutcome, type ModerationTarget } from './BanMemberModal.tsx';
@@ -258,6 +260,7 @@ export interface BanModalState {
 }
 
 function describeTarget(r: AdminReport, names: Record<string, string | null>): string {
+  if (r.reason.startsWith('Unsaid reply:')) return 'Echo reply';
   if (r.reason.startsWith('Unsaid:')) return 'Unsaid post';
   if (r.targetType === 'user') return names[r.targetId] ? `User “${names[r.targetId]}”` : 'User';
   if (r.targetType === 'message') return 'Message';
@@ -279,6 +282,8 @@ export const ReportsPage: React.FC<PageProps<AdminReport> & { onOpenSupport: (ui
   const [suspensions, setSuspensions] = useState<Record<string, Suspension>>({});
   const [banModal, setBanModal] = useState<BanModalState | null>(null);
   const [banNotice, setBanNotice] = useState<string | null>(null);
+  // What the server holds about each age-review member (undefined while loading, null when it could not be read).
+  const [reviews, setReviews] = useState<Record<string, ReviewState | null>>({});
   const { run, notice } = useActionError();
   useFocusItem(focusId, items, (r: AdminReport) => r.status, setFilter, onFocusHandled);
   const counts = useMemo(() => {
@@ -309,6 +314,17 @@ export const ReportsPage: React.FC<PageProps<AdminReport> & { onOpenSupport: (ui
   }, []);
 
   useEffect(() => {
+    const ids = [...new Set(visible.filter((r) => r.targetType === 'user' && isAgeReview(r.reason)).map((r) => r.targetId))].filter((id) => !(id in reviews));
+    if (!ids.length) return;
+    getReviewStates(ids).then((found) => setReviews((prev) => {
+      const next = { ...prev };
+      ids.forEach((id) => { next[id] = found[id] ?? null; });
+      return next;
+    }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible.map((r) => r.id).join()]);
+
+  useEffect(() => {
     const missing = [...new Set(visible.filter((r) => r.targetType === 'user').map((r) => r.targetId))].filter((id) => !(id in names));
     missing.forEach((id) => loadDisplayName(id).then((name) => setNames((prev) => ({ ...prev, [id]: name }))));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -328,6 +344,17 @@ export const ReportsPage: React.FC<PageProps<AdminReport> & { onOpenSupport: (ui
     setBanNotice(outcome.message);
     loadSuspensions().then(setSuspensions).catch(() => {});
   };
+
+  const confirmAllowRetry = (r: AdminReport) =>
+    onConfirm({
+      title: 'Allow another try?',
+      message: 'The birthday form comes back for this member, once. Their birthday still can’t be checked here, and access only opens if they enter an adult birthday. This report is marked resolved.',
+      confirmLabel: 'Allow another try',
+      run: async () => {
+        if (!(await grantAgeReviewClearance(r.targetId, r.id))) throw new Error('Could not allow another try');
+        await setInboxStatus('reports', r.id, 'resolved');
+      },
+    });
 
   const setStatus = (r: AdminReport, to: ReportStatus) => run(() => setInboxStatus('reports', r.id, to));
 
@@ -382,11 +409,11 @@ export const ReportsPage: React.FC<PageProps<AdminReport> & { onOpenSupport: (ui
                     {formatAgo(r.createdAt)} · {absolute(r.createdAt)}
                   </span>
                 </div>
-                <p className="text-[length:calc(15px_*_var(--fs,1))] text-fg">{r.reason.replace(/^Unsaid:\s*/, '')}</p>
+                <p className="text-[length:calc(15px_*_var(--fs,1))] text-fg">{r.reason.replace(/^Unsaid( reply)?:\s*/, '')}</p>
                 <p className="text-[length:calc(12px_*_var(--fs,1))] text-subtle mt-1 font-mono break-all">
                   {r.targetType === 'user' ? 'user' : 'id'}: {r.targetId}
                 </p>
-                {r.targetType === 'user' && isAgeReview(r.reason) && <AgeReviewHelp onOpenSupport={() => onOpenSupport(r.targetId)} />}
+                {r.targetType === 'user' && isAgeReview(r.reason) && <AgeReviewHelp review={reviews[r.targetId]} onOpenSupport={() => onOpenSupport(r.targetId)} onAllow={() => confirmAllowRetry(r)} />}
                 <div className="flex flex-wrap gap-2 mt-3">
                   {r.status === 'open' && (
                     <button onClick={() => setStatus(r, 'reviewing')} className="btn btn-secondary btn-sm">

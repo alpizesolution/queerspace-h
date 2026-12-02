@@ -5,6 +5,7 @@ import { getStorageItem, setStorageItem, STORAGE_KEYS } from '../utils/storage.t
 import { formatSyncFeedback, StorageOperationResult } from '../utils/sync-feedback.ts';
 import { isValidAvatar } from '../utils/avatar.ts';
 import { INTENTION_LABELS, SEXUAL_ORIENTATIONS, GENDER_IDENTITIES } from '../utils/matching-logic.ts';
+import { backgroundToStore, parseBackground } from '../utils/profileBackground.ts';
 import { calculateAge } from '../utils/ageEligibility.ts';
 
 export interface ProfileLoadResult {
@@ -15,8 +16,12 @@ export interface ProfileLoadResult {
   blockedPartnerIds?: string[];
   /** True when the cloud already holds the member's birthday (which is then never rewritten from the client). */
   cloudHasBirthDate?: boolean;
+  /** True when the cloud holds a public profile. False for an account that so far only has its private record (a birthday). */
+  cloudHasProfile?: boolean;
   /** The name on a COMPLETED cloud profile: an existing pseudonym, usable as it is without being reserved again. */
   cloudDisplayName?: string;
+  /** True when the cloud could not be read at all, so "no profile found" is not known. Not the same as an account with no profile. */
+  cloudError?: boolean;
 }
 
 /**
@@ -36,6 +41,8 @@ export function buildPublicProfilePayload(prefs: UserPreferences) {
     aboutMe: (prefs.aboutMe || '').trim().slice(0, 160),
     myVibe: (prefs.myVibe || '').slice(0, 24),
     personalStyle: (prefs.personalStyle || '').slice(0, 24),
+    // Only the small setting is stored (never media); no background (or a reset) removes the field.
+    background: backgroundToStore(prefs.background) ?? deleteField(),
     // Public SOGIE values are included only when that exact field is opted into visibility.
     sexualOrientation: prefs.showSexualOrientationOnProfile && prefs.sexualOrientation
       ? (prefs.sexualOrientation === 'Self-described' ? (prefs.sexualOrientationCustom ?? '') : prefs.sexualOrientation || '').trim().slice(0, 40)
@@ -130,6 +137,8 @@ export function mergeCloudProfile(
   set('aboutMe', typeof publicData.aboutMe === 'string' ? publicData.aboutMe.slice(0, 160) : undefined);
   set('myVibe', text(publicData.myVibe));
   set('personalStyle', text(publicData.personalStyle));
+  // A background that is gone from the cloud (a reset on another device) is gone here too; a malformed one is the default look.
+  merged.background = parseBackground(publicData.background);
   set('profileComplete', flag(publicData.profileComplete));
   set('showGenderExpressionOnProfile', flag(publicData.showGenderExpressionOnProfile));
   set('showAgeOnProfile', flag(publicData.showAgeOnProfile));
@@ -239,6 +248,33 @@ export async function saveAnonymousProfile(
 }
 
 /**
+ * Puts the birthday on the member's private cloud record by itself, without the profile.
+ *
+ * Profiles, connection requests and other adult-only features are decided on the server from this one field. It used to be
+ * sent only as part of a full profile save, so a save that failed or was skipped (a name that is taken, no connection, a new
+ * anonymous account on a device that still holds the old profile) left the member an adult on their phone and unknown to the
+ * server, with no way out. This writes just the birthday. A birthday the cloud already holds is never touched (the rules
+ * forbid changing it), and anything under 18 is refused by the rules.
+ * Returns true when the cloud holds a birthday afterwards.
+ */
+export async function saveBirthDateOnly(birthDate: string | undefined): Promise<boolean> {
+  const currentUser = auth?.currentUser;
+  if (!isFirebaseConfigured || !db || !currentUser || !birthDate) return false;
+  try {
+    const privateRef = doc(db, 'users', currentUser.uid, 'private', 'settings');
+    const existing = await getDoc(privateRef);
+    if (existing.exists() && existing.data()?.birthDate instanceof Timestamp) return true;
+    const stamp = Timestamp.fromDate(new Date(`${birthDate}T00:00:00.000Z`));
+    if (existing.exists()) await setDoc(privateRef, { birthDate: stamp, updatedAt: serverTimestamp() }, { merge: true });
+    else await setDoc(privateRef, { birthDate: stamp, blockedPartnerIds: [], createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+    return true;
+  } catch (err: unknown) {
+    console.warn('[ProfilePersistence] Birthday sync notice:', err instanceof Error ? err.message : String(err));
+    return false;
+  }
+}
+
+/**
  * Restores the user profile for the current anonymous session UID, falling back to local storage
  */
 export async function loadAnonymousProfile(): Promise<ProfileLoadResult> {
@@ -301,6 +337,7 @@ export async function loadAnonymousProfile(): Promise<ProfileLoadResult> {
       fromCloudSuccess: true,
       blockedPartnerIds: strings(privateData.blockedPartnerIds) ?? [],
       cloudHasBirthDate: privateData.birthDate instanceof Timestamp,
+      cloudHasProfile: publicSnap.exists(),
       cloudDisplayName: publicData.profileComplete === true ? text(publicData.displayName) : undefined,
     };
   } catch (err: unknown) {
@@ -309,6 +346,7 @@ export async function loadAnonymousProfile(): Promise<ProfileLoadResult> {
       prefs: defaultLocal,
       source: 'local',
       fromCloudSuccess: false,
+      cloudError: true,
     };
   }
 }

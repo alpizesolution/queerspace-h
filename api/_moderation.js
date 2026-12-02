@@ -12,7 +12,7 @@
 // admin who is moderating, never to anyone else.
 import { getAuth } from 'firebase-admin/auth';
 import { FieldValue } from 'firebase-admin/firestore';
-import { HttpError, getAdminApp, rateLimit, requireAdmin, safeId } from './_lib.js';
+import { HttpError, authenticate, getAdminApp, rateLimit, requireAdmin, safeId, send, sendError } from './_lib.js';
 
 export const BAN_SOURCES = ['echo_report', 'user_report', 'admin_user_management', 'manual'];
 export const REASON_MAX = 300;
@@ -214,4 +214,20 @@ export async function handleModeration({ db, uid, decoded }, body) {
   if (!action) throw new HttpError(400, 'unknown_action');
   if (action !== 'lookup') await rateLimit(db, uid, 'moderation', 60, 60_000);
   return ACTIONS[action](db, uid, body);
+}
+
+/**
+ * The HTTP side, POST only. It is served by api/admin-growth.js (the admin-only endpoint) rather than a file of its own,
+ * because the deployment is held at test/api/function-limit.test.js's limit of Serverless Functions.
+ */
+export async function moderationRoute(req, res) {
+  try {
+    const session = await authenticate(req);
+    const body = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : req.body;
+    return send(res, 200, await handleModeration(session, body ?? {}));
+  } catch (error) {
+    if (error instanceof SyntaxError) return send(res, 400, { error: 'bad_request' });
+    if (!(error instanceof HttpError) && error?.code === 'auth/id-token-revoked') return send(res, 401, { error: 'unauthenticated' });
+    return sendError(res, error);
+  }
 }

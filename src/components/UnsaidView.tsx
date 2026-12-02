@@ -1,8 +1,16 @@
+import { PageHeading } from './PageHeading.tsx';
 import React, { useEffect, useRef, useState } from 'react';
-import { CheckCircle2, Flag, Info, Plus, Trash2 } from 'lucide-react';
+import { Bell, CheckCircle2, Flag, Info, MessageCircle, Plus, Trash2 } from 'lucide-react';
 import { ConfirmDialog, Sheet } from './Sheet.tsx';
 import { FloatingAddButton } from './FloatingAddButton.tsx';
 import { CrisisSupportCard } from './CrisisSupportCard.tsx';
+import { ReactionIcon } from './ReactionIcons.tsx';
+import { EchoFilterBar, EchoKindPicker, EchoKindTag, echoCardClass, emptyEchoTitle } from './EchoCategories.tsx';
+import { MoodPicker, MoodPills } from './EchoMoods.tsx';
+import { EchoNotificationsSheet } from './EchoNotificationsSheet.tsx';
+import type { EchoNotificationsApi } from '../hooks/useEchoNotifications.ts';
+import { fetchUnsaidPost, type EchoNotification } from '../services/echoNotificationService.ts';
+import { UnsaidReplies } from './UnsaidReplies.tsx';
 import {
   deleteUnsaid,
   flagUnsaid,
@@ -16,7 +24,7 @@ import {
   reactToUnsaid,
   subscribeToUnsaid,
   UNSAID_MAX_LENGTH,
-  UNSAID_KINDS,
+  UNSAID_REPORT_REASONS,
   UnsaidKind,
   UnsaidPost,
   UnsaidReaction,
@@ -25,22 +33,23 @@ import {
 import { fetchIsCommunityAdmin } from '../services/communityService.ts';
 import { RESTRICTED_MESSAGE } from '../services/suspensionService.ts';
 import { whileActive } from '../utils/whileActive.ts';
+import { dailyEchoPrompt } from '../utils/dailyEchoPrompt.ts';
+import { kindAllowsReplies, kindInfo, matchesEchoFilter, type EchoFilter } from '../utils/echoKinds.ts';
 
 const REACTED_KEY = 'qs_unsaid_reacted';
-const REPORT_REASONS = ['Harassment or hate', 'Names or exposes someone', 'Spam or selling', 'Something else'];
 
-const PLACEHOLDERS: Record<UnsaidKind, string> = {
-  vent: "What's weighing on you?",
-  confession: 'The thing you never said out loud…',
-};
+/** What App tells Echoes about replies to the member's own posts (see hooks/useEchoReplyNotices.ts). */
+export interface EchoReplyNotices {
+  /** Replies the member has not seen yet, per post of theirs. */
+  unseenByPost: Record<string, number>;
+  /** The member looked at a post's replies. */
+  markSeen: (postId: string, replyCount: number) => void;
+}
 
-const FILTERS: { id: 'all' | UnsaidKind; label: string }[] = [
-  { id: 'all', label: 'All' },
-  { id: 'vent', label: 'Vents' },
-  { id: 'confession', label: 'Confessions' },
-];
-
-/** `img` swaps the emoji for a custom image from public/emoji. */
+/**
+ * The six reactions. `type` (stored) and the order never change. `emoji` is what each one means; it is drawn as line art by
+ * ReactionIcon (ReactionIcons.tsx). `img` is Crygago's original artwork in public/emoji, which its line-art is made from.
+ */
 const REACTIONS: { type: UnsaidReaction; emoji: string; label: string; img?: string }[] = [
   { type: 'hugs', emoji: '🫂', label: 'Sending a hug' },
   { type: 'same', emoji: '🤍', label: 'Same here' },
@@ -66,7 +75,9 @@ function saveReacted(map: Record<string, UnsaidReaction>) {
   }
 }
 
-export const UnsaidView: React.FC = () => {
+export const UnsaidView: React.FC<{ replyNotices?: EchoReplyNotices; notifications?: EchoNotificationsApi }> = ({ replyNotices, notifications }) => {
+  /** The reaction just chosen ("postId:type"), so only that one plays the small pop. */
+  const [popped, setPopped] = useState<string | null>(null);
   const [posts, setPosts] = useState<UnsaidPost[]>([]);
   // Older pages (loaded on request) and where the next one starts. Echoes stay until deleted or removed.
   const [older, setOlder] = useState<UnsaidPost[]>([]);
@@ -79,7 +90,12 @@ export const UnsaidView: React.FC = () => {
   const [myIds, setMyIds] = useState<Set<string>>(new Set());
   const [reacted, setReacted] = useState<Record<string, UnsaidReaction>>(loadReacted);
   const [kind, setKind] = useState<UnsaidKind>('vent');
-  const [filter, setFilter] = useState<'all' | UnsaidKind>('all');
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [highlightId, setHighlightId] = useState<string | null>(null);
+  const [moods, setMoods] = useState<string[]>([]);
+  const [filter, setFilter] = useState<EchoFilter>('all');
+  /** Posts whose replies are open. */
+  const [openThreads, setOpenThreads] = useState<Set<string>>(new Set());
   // The draft lives here, not in the sheet, so dismissing the composer by accident keeps what was typed.
   const [draft, setDraft] = useState('');
   const [posting, setPosting] = useState(false);
@@ -94,6 +110,8 @@ export const UnsaidView: React.FC = () => {
   const [isAdmin, setIsAdmin] = useState(false);
   const [toast, setToast] = useState<{ text: string; ok: boolean } | null>(null);
   const [now, setNow] = useState(() => Date.now());
+  // Same for every member until midnight in Manila; `now` ticks, so it rolls over without a reload.
+  const todaysPrompt = dailyEchoPrompt(now);
 
   const available = isUnsaidAvailable();
 
@@ -141,6 +159,24 @@ export const UnsaidView: React.FC = () => {
 
   const showCrisis = needsCrisisSupport(draft);
 
+  // Today's Echo prompt is optional inspiration. The ordinary buttons always open a blank composer,
+  // so a prompt that was inserted earlier and never edited is cleared; anything the member typed is kept.
+  const insertedPrompt = useRef<string | null>(null);
+  const openBlank = () => {
+    if (insertedPrompt.current !== null && draft === insertedPrompt.current) setDraft('');
+    insertedPrompt.current = null;
+    setComposeOpen(true);
+  };
+  const openWithPrompt = () => {
+    // A draft in progress is never overwritten by the prompt.
+    if (!draft.trim()) {
+      setDraft(todaysPrompt.text + '\n\n');
+      insertedPrompt.current = todaysPrompt.text + '\n\n';
+    }
+    setComposeError(null);
+    setComposeOpen(true);
+  };
+
   const handlePost = async (e: React.FormEvent) => {
     e.preventDefault();
     if (posting) return;
@@ -150,10 +186,11 @@ export const UnsaidView: React.FC = () => {
       return;
     }
     setPosting(true);
-    const result = await postUnsaid(kind, checked.text);
+    const result = await postUnsaid(kind, checked.text, moods);
     setPosting(false);
     if (result === 'posted') {
       setDraft('');
+      setMoods([]);
       setComposeError(null);
       setComposeOpen(false);
       setAnonInfoOpen(false);
@@ -170,6 +207,7 @@ export const UnsaidView: React.FC = () => {
 
   const handleReact = async (postId: string, type: UnsaidReaction) => {
     if (reacted[postId]) return;
+    setPopped(`${postId}:${type}`);
     const next = { ...reacted, [postId]: type };
     setReacted(next);
     saveReacted(next);
@@ -218,21 +256,67 @@ export const UnsaidView: React.FC = () => {
   };
 
   const visible = mergeUnsaidPages(posts, older).filter(
-    (p) => !reportedIds.has(p.id) && !removedIds.has(p.id) && (filter === 'all' || p.kind === filter)
+    (p) => !reportedIds.has(p.id) && !removedIds.has(p.id) && matchesEchoFilter(p.kind, filter)
   );
+
+  // Opening an Echo from a notification: show it (fetching it if it is older than what is on screen), open its replies, mark the
+  // notification read. An Echo that has since been deleted says so, and the notification is still marked read.
+  const openNotification = async (n: EchoNotification) => {
+    notifications?.markRead(n.id);
+    setNotifOpen(false);
+    setFilter('all');
+    if (!mergeUnsaidPages(posts, older).some((p) => p.id === n.postId)) {
+      const post = await fetchUnsaidPost(n.postId);
+      if (!post) {
+        setToast({ text: 'That Echo is no longer available.', ok: false });
+        return;
+      }
+      setOlder((current) => mergeUnsaidPages(current, [post]));
+      setRemovedIds((prev) => {
+        const next = new Set(prev);
+        next.delete(post.id);
+        return next;
+      });
+    }
+    if (n.type === 'reply') setOpenThreads((current) => new Set(current).add(n.postId));
+    setHighlightId(n.postId);
+    setTimeout(() => document.getElementById(`echo-${n.postId}`)?.scrollIntoView?.({ behavior: 'smooth', block: 'center' }), 60);
+    setTimeout(() => setHighlightId(null), 2500);
+  };
+
+  const toggleThread = (postId: string) =>
+    setOpenThreads((current) => {
+      const next = new Set(current);
+      if (!next.delete(postId)) next.add(postId);
+      return next;
+    });
 
   return (
     <div className="w-full max-w-2xl mx-auto px-4 sm:px-6 pt-5 sm:pt-10 pb-[calc(var(--tabbar-h)+6rem)] desk:pb-16">
       <div className="flex items-center justify-between gap-3 mb-4">
-        <div className="min-w-0">
-          <h1 className="text-2xl sm:text-[length:calc(28px_*_var(--fs,1))] font-semibold tracking-tight text-fg">Echoes</h1>
-          <p className="text-[length:calc(13px_*_var(--fs,1))] text-muted mt-0.5">Vent or confess anonymously.</p>
-        </div>
+        <PageHeading title="Echoes" tagline="Release, connect and uplift, anonymously." />
         {available && (
-          <button onClick={() => setComposeOpen(true)} className="btn btn-primary btn-sm hidden sm:inline-flex shrink-0">
-            <Plus className="w-4 h-4" />
-            Write an Echo
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {notifications && (
+              <button
+                type="button"
+                onClick={() => setNotifOpen(true)}
+                aria-label={notifications.unread > 0 ? `Echo notifications, ${notifications.unread} unread` : 'Echo notifications'}
+                className="icon-btn relative w-9 h-9 text-muted"
+              >
+                <Bell className="w-5 h-5" />
+                {notifications.unread > 0 && (
+                  <span className="absolute -top-0.5 -right-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-berry px-1 text-[length:calc(10px_*_var(--fs,1))] font-bold text-ink" aria-hidden="true">
+                    {notifications.unread > 9 ? '9+' : notifications.unread}
+                  </span>
+                )}
+              </button>
+            )}
+            <button onClick={openBlank} className="btn btn-primary btn-sm hidden sm:inline-flex">
+              <Plus className="w-4 h-4" />
+              Write an Echo
+            </button>
+          </div>
         )}
       </div>
 
@@ -240,23 +324,15 @@ export const UnsaidView: React.FC = () => {
         <p className="card p-5 text-sm text-muted">Echoes isn't available right now. Please try again later.</p>
       ) : (
         <>
-          <div
-            role="tablist"
-            aria-label="Filter posts"
-            className="-mx-4 px-4 sm:mx-0 sm:px-0 flex gap-2 overflow-x-auto scrollbar-none pb-1 mb-4"
-          >
-            {FILTERS.map(({ id, label }) => (
-              <button
-                key={id}
-                role="tab"
-                aria-selected={filter === id}
-                onClick={() => setFilter(id)}
-                className={`chip shrink-0 ${filter === id ? '!bg-fg !text-ink !border-fg' : ''}`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+          <section className="card p-4 mb-3" aria-label="Today's Echo">
+            <p className="text-[length:calc(11px_*_var(--fs,1))] font-semibold uppercase tracking-wide text-subtle">Today's Echo</p>
+            <p className="mt-1 text-[length:calc(15px_*_var(--fs,1))] leading-snug text-fg" data-testid="daily-echo-prompt">{todaysPrompt.text}</p>
+            <button type="button" onClick={openWithPrompt} className="btn btn-secondary btn-sm mt-3">
+              Write an Echo
+            </button>
+          </section>
+
+          <EchoFilterBar filter={filter} onChange={setFilter} />
 
           {loading ? (
             <div className="space-y-2.5" aria-hidden="true">
@@ -268,11 +344,9 @@ export const UnsaidView: React.FC = () => {
             <p className="text-center text-sm text-muted py-12">Couldn't load the wall. Please try again soon.</p>
           ) : visible.length === 0 ? (
             <div className="text-center py-14 px-6">
-              <p className="text-[length:calc(15px_*_var(--fs,1))] font-medium text-fg">
-                {filter === 'confession' ? 'No confessions yet' : filter === 'vent' ? 'No vents yet' : "It's quiet here"}
-              </p>
-              <p className="text-[length:calc(13px_*_var(--fs,1))] text-muted mt-1 mb-5">Be the first to let something out.</p>
-              <button onClick={() => setComposeOpen(true)} className="btn btn-secondary btn-sm">
+              <p className="text-[length:calc(15px_*_var(--fs,1))] font-medium text-fg">{emptyEchoTitle(filter)}</p>
+              <p className="text-[length:calc(13px_*_var(--fs,1))] text-muted mt-1 mb-5">Be the first to share something.</p>
+              <button onClick={openBlank} className="btn btn-secondary btn-sm">
                 Write an Echo
               </button>
             </div>
@@ -284,21 +358,17 @@ export const UnsaidView: React.FC = () => {
                 return (
                   <li
                     key={post.id}
-                    className={`relative overflow-hidden rounded-2xl border px-3.5 py-3 sm:px-4 anim-fade ${
-                      post.kind === 'confession'
-                        ? 'border-lavender/20 bg-gradient-to-br from-lavender/[0.09] via-surface to-surface'
-                        : 'border-berry/20 bg-gradient-to-br from-berry/[0.09] via-surface to-surface'
-                    }`}
+                    id={`echo-${post.id}`}
+                    className={`relative overflow-hidden rounded-2xl border px-3.5 py-3 sm:px-4 anim-fade ${echoCardClass(post.kind)}${highlightId === post.id ? ' ring-2 ring-lavender/60' : ''}`}
                   >
-                    <span className={`tag mb-1.5 ${post.kind === 'confession' ? '!text-lavender' : '!text-berry'}`}>
-                      {post.kind === 'confession' ? '🌙 Confession' : '☁️ Vent'}
-                    </span>
+                    <EchoKindTag kind={post.kind} className="mb-1.5" />
                     <p className="text-[length:calc(15px_*_var(--fs,1))] text-fg/90 leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">
                       {post.text}
                     </p>
+                    <MoodPills moods={post.moodTags} className="mt-2" />
                     <div className="flex flex-wrap items-center gap-y-0.5 mt-2 -ml-2 text-[length:calc(13px_*_var(--fs,1))] text-muted">
-                      <div className="flex flex-wrap items-center gap-0.5">
-                        {REACTIONS.map(({ type, emoji, label, img }) => {
+                      <div className="flex flex-wrap items-center gap-1 max-[340px]:gap-0">
+                        {REACTIONS.map(({ type, label }) => {
                           const active = myReaction === type;
                           return (
                             <button
@@ -308,16 +378,16 @@ export const UnsaidView: React.FC = () => {
                               aria-pressed={active}
                               aria-label={`${label}, ${post[type]}`}
                               title={label}
-                              className={`inline-flex items-center gap-1 h-8 min-w-8 justify-center px-1.5 rounded-full transition-colors cursor-pointer disabled:cursor-default disabled:opacity-40 ${
-                                active ? 'bg-plum/40 text-fg' : 'hover:bg-raised hover:text-fg'
+                              // Monochrome line art on a transparent button: muted lavender-gray at rest, the accent lavender
+                              // (with a faint outline) when chosen. Hover and press just scale the drawing a little.
+                              className={`group inline-flex items-center gap-1 h-8 min-w-8 justify-center px-1.5 max-[340px]:px-1 rounded-full bg-transparent transition-shadow cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-berry/60 disabled:cursor-default disabled:opacity-40 ${
+                                active ? 'text-lavender ring-1 ring-inset ring-lavender/35' : 'text-[var(--reaction-rest)]'
                               }`}
                             >
-                              {img ? (
-                                <img src={img} alt="" aria-hidden="true" width={20} height={20} className="w-5 h-5" />
-                              ) : (
-                                <span aria-hidden="true" className="text-[length:calc(17px_*_var(--fs,1))] leading-none">{emoji}</span>
-                              )}
-                              {post[type] > 0 && <span className="text-subtle">{post[type]}</span>}
+                              <span className={`inline-flex items-center justify-center transition-transform duration-150 ease-out group-enabled:group-hover:scale-110 group-enabled:group-active:scale-90 ${popped === `${post.id}:${type}` ? 'reaction-pop' : ''}`}>
+                                <ReactionIcon type={type} />
+                              </span>
+                              {post[type] > 0 && <span className={`text-[length:calc(11px_*_var(--fs,1))] tabular-nums ${active ? 'text-lavender' : 'text-subtle'}`}>{post[type]}</span>}
                             </button>
                           );
                         })}
@@ -342,6 +412,36 @@ export const UnsaidView: React.FC = () => {
                         )}
                       </div>
                     </div>
+
+                    {/* Replies exist only for Need Advice, Random Thoughts and the Uplift categories. The other three never show a Reply control
+                        (and firestore.rules refuses a reply to them regardless). */}
+                    {kindAllowsReplies(post.kind) && (
+                      <div className="mt-0.5 -ml-2 flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => toggleThread(post.id)}
+                          aria-expanded={openThreads.has(post.id)}
+                          aria-label={post.replyCount > 0 ? `${post.replyCount} ${post.replyCount === 1 ? 'reply' : 'replies'}. ${openThreads.has(post.id) ? 'Hide' : 'Show'} replies` : 'Reply'}
+                          className="inline-flex h-8 items-center gap-1.5 rounded-full px-2 text-[length:calc(13px_*_var(--fs,1))] font-medium text-[var(--reaction-rest)] transition-colors hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-berry/60 cursor-pointer"
+                        >
+                          <MessageCircle className="h-4 w-4" aria-hidden="true" />
+                          <span>{post.replyCount > 0 ? `${post.replyCount} ${post.replyCount === 1 ? 'reply' : 'replies'}` : 'Reply'}</span>
+                        </button>
+                        {mine && (replyNotices?.unseenByPost[post.id] ?? 0) > 0 && (
+                          <span className="inline-flex h-5 items-center rounded-full bg-berry px-2 text-[length:calc(11px_*_var(--fs,1))] font-bold text-ink" aria-label={`${replyNotices!.unseenByPost[post.id]} new ${replyNotices!.unseenByPost[post.id] === 1 ? 'reply' : 'replies'}`}>
+                            {replyNotices!.unseenByPost[post.id]} new
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    {kindAllowsReplies(post.kind) && openThreads.has(post.id) && (
+                      <UnsaidReplies
+                        post={post}
+                        isAdmin={isAdmin}
+                        onViewed={mine ? (count) => { replyNotices?.markSeen(post.id, count); notifications?.markPostRead(post.id); } : undefined}
+                        onToast={setToast}
+                      />
+                    )}
                   </li>
                 );
               })}
@@ -358,8 +458,25 @@ export const UnsaidView: React.FC = () => {
             </div>
           )}
 
-          <FloatingAddButton onClick={() => setComposeOpen(true)} label="Write an Echo" />
+          <FloatingAddButton onClick={openBlank} label="Write an Echo" />
         </>
+      )}
+
+      {notifOpen && notifications && (
+        <EchoNotificationsSheet
+          items={notifications.items}
+          unread={notifications.unread}
+          loaded={notifications.loaded}
+          hasMore={notifications.hasMore}
+          loadingMore={notifications.loadingMore}
+          prefs={notifications.prefs}
+          onClose={() => setNotifOpen(false)}
+          onOpen={openNotification}
+          onMarkRead={notifications.markRead}
+          onMarkAll={notifications.markAllRead}
+          onLoadMore={notifications.loadMore}
+          onPrefs={notifications.setPrefs}
+        />
       )}
 
       {composeOpen && (
@@ -373,21 +490,7 @@ export const UnsaidView: React.FC = () => {
           }
         >
           <form id="qs-new-echo" onSubmit={handlePost} className="flex flex-col gap-3 text-fg">
-            <div className="flex gap-2" role="radiogroup" aria-label="Post type">
-              {UNSAID_KINDS.map(({ id, label }) => (
-                <button
-                  key={id}
-                  type="button"
-                  role="radio"
-                  aria-checked={kind === id}
-                  aria-pressed={kind === id}
-                  onClick={() => setKind(id)}
-                  className="chip"
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+            <EchoKindPicker value={kind} onChange={setKind} />
             <textarea
               rows={5}
               maxLength={UNSAID_MAX_LENGTH}
@@ -396,10 +499,11 @@ export const UnsaidView: React.FC = () => {
                 setDraft(e.target.value);
                 setComposeError(null);
               }}
-              placeholder={PLACEHOLDERS[kind]}
+              placeholder={kindInfo(kind).placeholder}
               aria-label="Write something unsaid"
               className="input text-base sm:text-[length:calc(15px_*_var(--fs,1))] resize-none"
             />
+            <MoodPicker value={moods} onChange={setMoods} />
             {showCrisis && <CrisisSupportCard message="You're not alone, and you matter." />}
             <div>
               <div className="flex items-center gap-1.5">
@@ -419,7 +523,7 @@ export const UnsaidView: React.FC = () => {
               </div>
               {anonInfoOpen && (
                 <p className="mt-1 text-[length:calc(12px_*_var(--fs,1))] leading-relaxed text-muted">
-                  No names, no replies. Nobody can see who wrote an echo; only you can tell which ones are yours, and you can delete yours any time.
+                  No names. Nobody can see who wrote an echo or a reply; only you can tell which ones are yours, and you can delete them any time. Need Advice, Random Thoughts, Little Wins, Gratitude and Daydreams take replies; the rest are reactions only.
                 </p>
               )}
             </div>
@@ -431,7 +535,7 @@ export const UnsaidView: React.FC = () => {
         <Sheet title="Report this post" onClose={() => setReportingId(null)} size="sm">
           <p className="mb-3">It's hidden for you right away. Posts with several reports are hidden for everyone.</p>
           <div className="flex flex-col gap-2">
-            {REPORT_REASONS.map((reason) => (
+            {UNSAID_REPORT_REASONS.map((reason) => (
               <button key={reason} onClick={() => handleReport(reason)} className="btn btn-secondary justify-start">
                 {reason}
               </button>

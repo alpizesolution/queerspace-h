@@ -25,17 +25,21 @@ test('the page shows what the server returned, and never reads the profile or pr
 });
 
 test('owner-only controls exist only on the owner\'s own page', () => {
-  const owner = page.slice(page.indexOf('{isSelf && ('), page.indexOf('{details.length > 0'));
-  for (const text of ['Edit profile', 'Share profile', 'What others can see']) assert.ok(owner.includes(text), `${text} is inside the owner block`);
+  const owner = page.slice(page.indexOf('{isSelf && ('), page.indexOf('<h1'));
+  for (const text of ['Edit profile', 'Share profile', 'Profile settings']) assert.ok(owner.includes(text), `${text} is inside the owner block`);
   const outside = page.replace(owner, '');
-  for (const text of ['Edit profile', 'Share profile', 'What others can see']) assert.equal(outside.includes(text), false, `${text} appears nowhere else`);
+  for (const text of ['Edit profile', 'Share profile', 'Profile settings']) assert.equal(outside.includes(text), false, `${text} appears nowhere else`);
+  assert.match(owner, /\{onOpenProfileSettings && <button/, 'the gear is only offered when the app gives the page a settings destination, and only in the owner block');
+  // Settings are not spread over the profile: the visibility summary lives in Profile settings now.
+  assert.equal(page.includes('What others can see'), false, 'no settings card on the profile page');
+  assert.ok(read('src/components/ProfileSettingsPage.tsx').includes('What others can see'));
   assert.match(page, /const showBar = !isSelf && data !== null && action\.kind !== 'none';/);
   assert.match(page, /\{member && !isSelf && \(\s*<div className="relative"/, 'the Report / Block menu is for visitors only');
 });
 
 test('contact only ever goes through the existing request flow, about a live Looking For post', () => {
   assert.match(page, /<ConnectionRequestSheet post=\{requestPost\}/);
-  assert.match(page, /Send Connection Request/);
+  assert.match(page, /Send Signal/);
   assert.doesNotMatch(page + sections + service, /request-create|action: 'create'|send-message|signalsPairs|connection_requests/, 'the page cannot create contact itself');
   assert.match(page, /onOpenConversation\(action\.conversationId\)/, 'a conversation only opens once it already exists');
   assert.match(read('src/utils/profileView.ts'), /if \(posts\.length === 0\) return \{ kind: 'unavailable' \}/);
@@ -50,7 +54,10 @@ test('an age is requested only when the member shows one and the viewer is conne
 test('blocked, ineligible and hidden members are handled: no profile, clear words, and no contact action', () => {
   assert.match(page, /You blocked this member/);
   assert.match(page, /This profile isn’t available/);
-  assert.match(page, /Profiles are for adult members/);
+  // A refusal about the VIEWER's own account says so (no birthday on the server yet, or a paused account), never that the profile was removed.
+  assert.match(page, /Finish setting up your account/);
+  assert.match(page, /Your account is paused/);
+  assert.doesNotMatch(page, /Profiles are for adult members/);
   assert.match(read('src/utils/profileView.ts'), /if \(response\.blocked\) return \{ kind: 'blocked' \}/);
   assert.match(page, /onBlockMember\(memberId\); onClose\(\);/, 'blocking closes the page');
   assert.match(page, /<ReportMemberSheet/);
@@ -167,7 +174,7 @@ test('an unsupported or failing profile API gives the page a named error state, 
 });
 
 test('unknown GET views are refused, and profile lookups are limited per viewer on the server', () => {
-  assert.match(signals, /\['messages', 'pairs', 'requests', 'profile'\]\.includes\(view\)\) return send\(res, 400, \{ error: 'invalid_view' \}\)/);
+  assert.match(signals, /\['messages', 'pairs', 'requests', 'profile', 'gifs', 'vibe', 'background-image', 'support-image']\.includes\(view\)\) return send\(res, 400, \{ error: 'invalid_view' \}\)/);
   assert.match(profiles, /import \{ rateLimit \} from '\.\/_lib\.js'/);
   assert.match(profiles, /PROFILE_LOOKUPS_PER_MINUTE = 60/);
   assert.match(profiles, /if \(memberId !== uid\) await counting\.run\(uid, \(\) => rateLimit\(db, uid, 'profile-view', PROFILE_LOOKUPS_PER_MINUTE, 60_000\)\)/, 'own profile is not counted, and one viewer\'s counter updates take turns');
@@ -219,14 +226,14 @@ test('each public post card on a profile opens the original post, with its own t
 test('the original post is opened live from community_posts by id, never copied, with the same card and handlers as the feed', () => {
   const sub = communityService.slice(communityService.indexOf('export function subscribeToCommunityPost'), communityService.indexOf('/** Live replies for one post'));
   assert.match(sub, /doc\(firestore, 'community_posts', postId\)/, 'the original document');
-  assert.match(sub, /onSnapshot\(/, 'live, so likes and replies show');
+  assert.match(sub, /onSnapshot\(/, 'live, so Stardust and replies show');
   assert.doesNotMatch(sub, /setDoc|addDoc|updateDoc|writeBatch|deleteDoc|\.set\(/, 'reading only: nothing is created, restored or changed');
   assert.match(sub, /snap\.exists\(\) \? \{ status: 'ready'.* : \{ status: 'unavailable' \}/, 'a deleted post is unavailable, not rebuilt');
   assert.match(sub, /onState\(postLoadFromError\(err\)\)/);
   assert.match(feedView, /subscribeToCommunityPost\(focusPostId, setFocus\)/);
   assert.match(feedView, /const listed = focusMode \? \(focusedPost \? \[focusedPost\] : \[\]\) : filteredPosts;/, 'the same list and card, with one post in it');
   assert.match(feedView, /\{listed\.map\(\(post\) => \{/);
-  assert.match(feedView, /handleLikePost\(post\.id\)/, 'likes go to the original post');
+  assert.match(feedView, /handleStardust\(post\)/, 'Stardust goes to the original post');
   assert.match(feedView, /const isRepliesExpanded = expandedReplies\[post\.id\] \?\? focusMode;/, 'replies are open on a single post');
   assert.match(feedView, /postVisibleTo\(focus\.post, blockedPartnerIds\)/, 'a blocked author\'s post is not shown');
 });
@@ -249,7 +256,8 @@ test('the app opens a post with history, so Back returns to the profile, and a s
   assert.match(app, /const postId = postIdFromSearch\(window\.location\.search\);/);
   assert.match(app, /focusPostId=\{focusPostId\} onCloseFocus=\{closePost\}/);
   assert.match(app, /const profileNav = useMemo\(\(\) => \(\{ openProfile, openPost \}\)/);
-  assert.match(feedView, /postLink\(window\.location\.origin, post\.id\)/, 'sharing a post gives a link that opens that post');
+  // Cosmos posts no longer have a Share button; a post link (from a profile, or one shared earlier) still opens that post.
+  assert.doesNotMatch(feedView, /postLink\(|navigator\.share/);
 });
 
 test('no rules, API or schema changed to open a post', () => {

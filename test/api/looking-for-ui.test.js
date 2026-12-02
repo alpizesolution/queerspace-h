@@ -14,21 +14,38 @@ const app = read('src/App.tsx');
 const rules = read('firestore.rules');
 const lfRules = rules.slice(rules.indexOf('4b. COSMOS "LOOKING FOR" BOARD'), rules.indexOf('5. ABUSE & SAFETY REPORTS'));
 
-test('Cosmos gets a Community / Looking For switch under the heading, and the community feed is kept as it was', () => {
+test('Cosmos gets a Looking For / Community switch under the heading, and the community feed is kept as it was', () => {
   const heading = cosmos.indexOf('>COSMOS</h1>');
   const tabs = cosmos.indexOf('aria-label="Cosmos sections"');
   assert.ok(heading > 0 && tabs > heading, 'the switch sits below the Cosmos heading');
-  assert.match(cosmos, /\['community', 'Community'\], \['lookingFor', 'Looking For'\]/);
+  assert.match(cosmos, /\['lookingFor', 'Looking For'\], \['community', 'Community'\]/);
   assert.match(cosmos, /section === 'lookingFor' && !focusMode \? \(\s*<LookingForView/);
   // Every community category, post action and the composer are still there.
-  for (const label of ['All', 'Cozy Vents', 'Books & Media', 'Friend Finder', 'Dating', 'General']) assert.ok(read('src/utils/communityCategories.ts').includes(`label: '${label}'`), label);
-  for (const kept of ['subscribeToCommunity', 'setCommunityLike', 'replyToCommunityPost', 'createCommunityPost', 'adminDeleteCommunityPost', 'subscribeToReplies']) assert.ok(cosmos.includes(kept), kept);
-  assert.match(cosmos, /useState<'community' \| 'lookingFor'>\('community'\)/, 'opens on Community');
+  for (const label of ['All', 'Cozy Events', 'Books & Media', 'Community Talk', 'Experiences']) assert.ok(read('src/utils/communityCategories.ts').includes(`label: '${label}'`), label);
+  for (const kept of ['subscribeToCommunity', 'replyToCommunityPost', 'createCommunityPost', 'adminDeleteCommunityPost', 'subscribeToReplies']) assert.ok(cosmos.includes(kept), kept);
+  assert.match(cosmos, /useState<'community' \| 'lookingFor'>\('lookingFor'\)/, 'opens on Looking For');
+});
+
+test('one New post button in the COSMOS header serves both tabs; Looking For has none of its own below the filters', () => {
+  // The single header button (top right, same classes on both tabs) opens the composer of the tab you are on.
+  assert.equal((cosmos.match(/>\s*<Plus className="w-4 h-4" \/>\s*New post/g) ?? []).length, 1, 'one header button, not two');
+  assert.match(cosmos, /onClick=\{section === 'lookingFor' \? \(\) => setLookingForCompose\(\(n\) => n \+ 1\) : openComposer\}/);
+  assert.match(cosmos, /className="btn btn-primary btn-sm hidden sm:inline-flex"/);
+  const headerButton = cosmos.indexOf('<Plus className="w-4 h-4" />');
+  assert.ok(headerButton > cosmos.indexOf('>COSMOS</h1>') && headerButton < cosmos.indexOf('aria-label="Cosmos sections"'), 'in the header row, above the tabs');
+  assert.match(cosmos, /<LookingForView composeRequest=\{lookingForCompose\}/);
+  // Looking For no longer draws its own button beside the filters, but still opens its composer (with the same profile checks) and keeps the phone button.
+  assert.doesNotMatch(board, /New post\s*<\/button>/);
+  assert.match(board, /composeRequest = 0/);
+  assert.match(board, /if \(composeRequest > 0\) openComposer\(null\)/);
+  assert.match(board, /<FloatingAddButton onClick=\{\(\) => openComposer\(null\)\} label="New Looking For post" \/>/);
+  assert.match(cosmos, /<FloatingAddButton onClick=\{openComposer\} label="New post" \/>/);
 });
 
 test('Looking For has the six categories and the filters asked for', () => {
   const util = read('src/utils/lookingFor.ts');
-  for (const label of ['All', 'Dating', 'Friendship', 'Kausap', 'Gaming Buddies', 'Open to Connections']) assert.ok(util.includes(`label: '${label}'`), label);
+  for (const label of ['All', 'Friendship', 'Dating / R4R', 'Activity Buddy', 'Gaming Buddy', 'Travel Buddy']) assert.ok(util.includes(`label: '${label}'`), label);
+  // Older posts keep their intention and stay readable.
   for (const label of ['Someone to talk to', 'Gaming buddy', 'Open to connections']) assert.ok(util.includes(label), label);
   for (const filter of ['Age range', 'Location', 'Interests', 'Mature posts']) assert.ok(board.includes(filter), filter);
 });
@@ -43,35 +60,31 @@ test('the composer has every requested field, and the NSFW toggle with its descr
   assert.equal((composer.match(/<form/g) || []).length, 1, 'no nested forms');
 });
 
-test('a covered post puts none of its sensitive text on the page', () => {
-  const start = board.search(/\)\s*:\s*\(\s*<SensitiveCover/);
-  assert.ok(start > 0, 'the covered branch exists');
-  const covered = board.slice(start, board.indexOf('</article>', start));
-  assert.ok(covered.includes('SensitiveCover'), 'the shared cover stands in for the text');
-  for (const field of ['post.title', 'post.intro', 'post.lookingFor', 'post.tags', 'post.region']) assert.equal(covered.includes(field), false, `${field} must not render while covered`);
-  assert.match(read('src/components/SensitiveCover.tsx'), /Sensitive content/);
-  assert.match(covered, /onReveal=\{\(\) => reveal\(post\)\}/);
-  assert.match(read('src/components/SensitiveCover.tsx'), /Reveal content/);
-  assert.match(read('src/components/SensitiveCover.tsx'), /aria-hidden="true" className="space-y-2 blur/);
+test('Looking For posts show in full: an NSFW post is only labelled with its badge, with no cover, blur or reveal', () => {
+  for (const gone of ['SensitiveCover', 'Reveal content', 'Sensitive content', 'EyeOff', 'revealed', 'setRevealed', 'confirmReveal', 'Show sensitive content', 'postPresentation', 'revealNeedsDialog']) {
+    assert.equal(board.includes(gone), false, `the board has no ${gone}`);
+  }
+  assert.match(board, /<LookingForBody\s+post=\{post\}/, 'every post mounts its real content');
+  assert.match(board, /canCoverAgain=\{false\}/, 'no "Hide again" on the board');
+  assert.match(board, /\{post\.isNsfw && <Badge tone="nsfw">NSFW<\/Badge>\}/, 'the badge is shown only for NSFW posts');
+  assert.equal((board.match(/<Badge tone="nsfw">/g) || []).length, 1);
 });
 
-test('content is only ever revealed by an explicit action on that one post', () => {
-  assert.match(board, /useState<Set<string>>\(\(\) => new Set\(\)\)/, 'starts with nothing revealed, and is not stored');
-  assert.doesNotMatch(board, /localStorage|sessionStorage/, 'reveals are not remembered between visits');
-  const adds = [...board.matchAll(/setRevealed\(/g)].length;
-  assert.equal(adds, 3, 'reveal, confirm and hide-again are the only places that change it');
-  // None of them live in an effect or an observer, so scrolling can never reveal anything.
-  assert.doesNotMatch(board, /IntersectionObserver|onScroll|useEffect\([^)]*setRevealed/);
-  assert.match(board, /if \(nsfwPreference === 'hide'\) return;/, '"always hide" has no way in');
-  assert.match(board, /revealNeedsDialog\(nsfwPreference\)/);
-  assert.match(board, /Show sensitive content\?/);
+test('the cover still exists for the other places that use it (profile pages), unchanged', () => {
+  const profile = read('src/components/ProfileSections.tsx');
+  assert.match(profile, /SensitiveCover/);
+  assert.match(profile, /if \(nsfwPreference === 'hide'\) return;/);
+  assert.match(read('src/components/SensitiveCover.tsx'), /Reveal content/);
+  assert.match(read('src/components/SensitiveCover.tsx'), /aria-hidden="true" className="space-y-2 blur/);
+  assert.match(read('src/utils/lookingFor.ts'), /export function postPresentation/);
 });
 
 test('the content setting is in Settings, defaults to Always hide, and is stored on the device', () => {
   const util = read('src/utils/nsfwPreference.ts');
   assert.match(util, /DEFAULT_NSFW_PREFERENCE: NsfwPreference = 'hide'/);
   for (const label of ['Always hide', 'Ask before revealing', 'Show after confirmation']) assert.ok(util.includes(label), label);
-  assert.match(settings, /Show NSFW content/);
+  assert.match(settings, /<NsfwPreferenceControl/);
+  assert.match(read('src/components/NsfwPreferenceControl.tsx'), /Show NSFW content/);
   assert.match(app, /loadNsfwPreference/);
   assert.match(app, /nsfwPreference=\{nsfwPreference\}/);
 });
@@ -174,7 +187,7 @@ test('the server builds the same display title as the app, and leaves posts with
   assert.equal(displayTitle({ title: 'Old post' }), 'Old post');
   assert.equal(displayTitle({ age: 20, flair: 'bogus', title: 'Old post' }), 'Old post');
   assert.equal(displayTitle(null), '');
-  assert.match(read('api/_requests.js'), /displayTitle\(post\)\.slice\(0, 130\)/, 'request lists show the generated title');
+  assert.match(read('api/_requests.js'), /\(community \? post\.title\.trim\(\) : displayTitle\(post\)\)\.slice\(0, 130\)/, 'request lists show the generated title for a Looking For post, and a Cosmos post title as written');
 });
 
 test('the composer asks for the flair with compact pills, previews the generated title, and no longer lets the age be chosen', () => {
@@ -200,7 +213,7 @@ test('NSFW Connection appears in the composer and on the board with its own subt
   assert.match(composer, /id === NSFW_INTENTION \? \(draft\.intention === id \? '!bg-danger\/20 !text-danger !border-danger\/60'/);
   assert.match(composer, /disabled=\{alwaysMature\}/, 'the NSFW switch is locked on for this intention');
   assert.match(board, /chipClass=\{\(id, on\) => \(id === 'nsfw' \?/, 'a distinct filter chip');
-  assert.match(lfRules, /return \['dating', 'friendship', 'talk', 'gaming', 'open', 'nsfw'\];/);
+  assert.match(lfRules, /return \['dating', 'friendship', 'talk', 'gaming', 'open', 'nsfw', 'activity', 'travel'\];/);
   assert.match(lfRules, /\(data\.intention != 'nsfw' \|\| data\.isNsfw == true\)/, 'the rules force it to be mature');
   assert.match(read('src/utils/lookingFor.ts'), /const isNsfw = draft\.isNsfw \|\| draft\.intention === NSFW_INTENTION;/);
 });
@@ -231,10 +244,9 @@ test('a published post shows meta, then the title, then About me, then About you
   assert.match(body, /\{post\.intro\}/);
   assert.match(body, /\{post\.lookingFor\}/);
   assert.match(body, /INTENTION_LABELS\[intention\]/);
-  for (const file of ['LookingForView', 'ProfileSections']) {
-    const view = read(`src/components/${file}.tsx`);
-    assert.match(view, /presentation !== 'open' && <Badge>\{INTENTION_LABELS\[post\.intention\]\}<\/Badge>/, `${file}: no repeated intention once the post is open`);
-  }
+  // Profile pages still cover mature posts, and repeat the intention only while one is covered; the board is always open.
+  assert.match(read('src/components/ProfileSections.tsx'), /presentation !== 'open' && <Badge>\{INTENTION_LABELS\[post\.intention\]\}<\/Badge>/);
+  assert.equal(read('src/components/LookingForView.tsx').includes('presentation'), false, 'the board has one open presentation');
 });
 
 test('the rules require 100 trimmed characters in both sections on a new post, and only on a section an edit changes', () => {
@@ -272,15 +284,15 @@ test('both category rows are one-line scrollers that never clip, hide the scroll
   assert.doesNotMatch(board, /-mx-4 px-4 sm:mx-0 sm:px-0 flex flex-1/, 'the Looking For row no longer overlaps the filter button');
 });
 
-test('the filter row lists exactly All, Cozy Vents, Books & Media, Friend Finder and Dating, and no user-facing text says R4R', () => {
+test('the Community filter row lists exactly All, Cozy Events, Books & Media, Community Talk and Experiences, and Community text never says R4R', () => {
   const categories = read('src/utils/communityCategories.ts');
-  const filter = categories.slice(categories.indexOf('export const FILTER_CATEGORIES'));
-  assert.match(filter, /CATEGORIES\.filter\(\(c\) => c\.id !== 'general'\)/);
-  assert.match(categories, /\{ id: 'advice', label: 'Dating' \}/, 'the stored value "advice" is unchanged; only the label is');
+  assert.match(categories, /export const FILTER_CATEGORIES = CATEGORIES;/);
+  assert.doesNotMatch(categories.slice(categories.indexOf('export const CATEGORIES'), categories.indexOf('export const COMPOSER_CATEGORIES')), /friends|advice|Friend Finder|Dating/, 'Friend Finder and Dating are not Community choices any more');
+  assert.match(categories, /advice: 'Dating'/, 'older posts keep their stored category and label');
   for (const file of ['src/components/CommunityFeedView.tsx', 'src/components/ProfileSections.tsx', 'src/utils/communityCategories.ts', 'src/components/Hero.tsx', 'src/components/InfoModals.tsx', 'scripts/seo/pages.mjs', 'public/sapphic-community-philippines.html']) {
     const text = read(file);
     assert.doesNotMatch(text, /R4R|Dating (&|&amp;) Advice|Dating (&|&amp;) R4R/i, file);
   }
-  assert.match(read('src/services/communityService.ts'), /\['vents', 'media', 'friends', 'advice', 'general'\]/, 'stored categories are untouched');
-  assert.match(rules, /cat in \['general', 'media', 'vents', 'friends', 'advice'\]/, 'the rules are untouched');
+  assert.match(read('src/services/communityService.ts'), /\['events', 'media', 'talk', 'experiences', 'vents', 'friends', 'advice', 'general'\]/, 'older stored categories still read');
+  assert.match(rules, /cat in \['events', 'media', 'talk', 'experiences'\]/, 'new posts use the four Community categories');
 });

@@ -55,6 +55,8 @@ import { countUnreadSupport } from '../services/supportService.ts';
 import { deleteCommunityPost, subscribeToCommunity } from '../services/communityService.ts';
 import type { CommunityPost } from '../types.ts';
 import { whileActive } from '../utils/whileActive.ts';
+import { kindInfo, toUnsaidKind } from '../utils/echoKinds.ts';
+import { echoTagClass } from '../components/EchoCategories.tsx';
 
 type Tab = 'overview' | 'support' | 'room' | 'suggestions' | 'reports' | 'moderation' | 'updates';
 
@@ -388,7 +390,7 @@ const Dashboard: React.FC = () => {
               </button>
             ))}
           </div>
-          {moderationView === 'birthdays' ? <BirthdayCorrectionsTab /> : <ModerationTab onConfirm={setConfirm} />}
+          {moderationView === 'birthdays' ? <BirthdayCorrectionsTab onConfirm={setConfirm} onOpenSupport={(uid) => { go('support'); setSupportFocus(uid); }} /> : <ModerationTab onConfirm={setConfirm} />}
         </>
       )}
       {tab === 'updates' && <AppUpdatesTab onConfirm={setConfirm} />}
@@ -678,8 +680,8 @@ const ModerationTab: React.FC<{ onConfirm: (c: PendingConfirm) => void }> = ({ o
             {unsaid.map((p) => (
               <li key={p.id} className="card p-4">
                 <div className="flex items-center gap-2 mb-2">
-                  <span className={`tag ${p.kind === 'confession' ? '!text-lavender' : '!text-berry'}`}>
-                    {p.kind === 'confession' ? 'Confession' : 'Vent'}
+                  <span className={`tag ${echoTagClass(toUnsaidKind(p.kind))}`}>
+                    {kindInfo(p.kind).emoji} {kindInfo(p.kind).label}
                   </span>
                   <span className={`text-[length:calc(12px_*_var(--fs,1))] ${p.flags >= 3 ? 'text-danger' : 'text-subtle'}`}>
                     {p.flags} {p.flags === 1 ? 'flag' : 'flags'}

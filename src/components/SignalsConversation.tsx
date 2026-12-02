@@ -2,6 +2,7 @@ import React, { FormEvent, KeyboardEvent, useCallback, useEffect, useLayoutEffec
 import { ArrowDown, ArrowLeft, Camera, Ellipsis, ImagePlus, LoaderCircle, MessageCircle, RefreshCw, Reply, Send, X } from 'lucide-react';
 import { auth } from '../lib/firebase.ts';
 import { useVisualViewport } from '../hooks/useVisualViewportHeight.ts';
+import { useComposerFocus } from '../hooks/useComposerFocus.ts';
 import { MemberAvatar } from './ProfileNav.tsx';
 import { ConfirmDialog } from './Sheet.tsx';
 import { isValidAvatar } from '../utils/avatar.ts';
@@ -9,6 +10,21 @@ import { soundEffects } from '../utils/sound.ts';
 import { SwipeToReply } from './SwipeToReply.tsx';
 import { TimedPhotoComposer } from './TimedPhotoComposer.tsx';
 import { TimedPhotoViewer } from './TimedPhotoViewer.tsx';
+import { GifBubble, GifIcon, GifPicker } from './GifPicker.tsx';
+import { StickerBubble, StickerPicker, StickersIcon } from './Stickers.tsx';
+import { rememberSticker, STICKER_TEXT, type Sticker } from '../utils/stickers.ts';
+import { ReplyQuote } from './ReplyQuote.tsx';
+import { ComfortCardBubble, ComfortCardPicker, ComfortCardsIcon } from './ComfortCards.tsx';
+import type { ComfortCard } from '../utils/comfortCards.ts';
+import { NsfwCardBubble } from './NsfwCards.tsx';
+import { TestInviteBubble, TestPicker, TestsIcon } from './TestInvites.tsx';
+import { NSFW_CARD_TEXT, type NsfwCard } from '../utils/nsfwCards.ts';
+import type { NsfwPreference } from '../utils/nsfwPreference.ts';
+import { TwoTruthsCard, TwoTruthsCreator, TwoTruthsIcon } from './TwoTruthsGame.tsx';
+import { VibeChip } from './CurrentVibe.tsx';
+import { useMemberVibe } from '../hooks/useMemberVibe.ts';
+import { gameProblemText, parseGame, type Challenge } from '../utils/twoTruths.ts';
+import { gifSendProblemText, type GifInfo } from '../utils/gif.ts';
 import { pickedFileProblem, pickProblemText, photoCard, photoReadProblemText, type PhotoTimer } from '../utils/timedPhoto.ts';
 import { copyPickedPhoto, prepareTimedPhoto, sendPhotoProblemText, sendTimedPhoto } from '../services/timedPhotoService.ts';
 import { hasNewIncomingMessage } from '../utils/incomingMessage.ts';
@@ -17,6 +33,7 @@ import { QUICK_REACTIONS } from '../utils/reactions.ts';
 import {
   applyMyReaction,
   describeSendFailure,
+  MESSAGE_PAGE_SIZE,
   mergeMessages,
   newerCursor,
   visibleThread,
@@ -39,6 +56,16 @@ type SignalsConversationProps = {
   onBack: () => void;
   /** The other member's id, so their avatar can open their profile. */
   partnerId?: string;
+  /** This member's own NSFW setting (on this device): it decides whether NSFW Cards can be sent or read here. Defaults to hidden. */
+  nsfwPreference?: NsfwPreference;
+  /** Opens the app's settings (from a hidden NSFW Card or the locked NSFW deck). */
+  onOpenSettings?: () => void;
+  /**
+   * When the other member's latest activity landed, from the live listener on the member's own inbox document (null when the latest
+   * line is their own). A change means something new is waiting (a message, or a guess at a Two Truths and a Lie), so the open
+   * conversation reads it now instead of waiting for the next poll.
+   */
+  liveAt?: number | null;
   /** Ends this connection with the existing `end` action. Resolves to null on success, or a message to show. */
   onEnd?: () => Promise<string | null>;
 };
@@ -71,10 +98,12 @@ async function request<T>(path: string, body?: Record<string, unknown>): Promise
       not_allowed: 'You can no longer message this connection.',
       pair_not_found: 'This connection could not be found.',
       pair_not_active: 'This connection has ended.',
+      conversation_unavailable: 'This conversation isn’t available right now.',
       account_unavailable: 'Messaging is temporarily unavailable for this account.',
+      invalid_card: 'That card isn’t available. Please pick another.',
       internal_error: 'Signals is temporarily unavailable. Please try again.',
     };
-    throw new Error(messages[data.error ?? ''] || 'Could not complete that action. Please try again.');
+    throw Object.assign(new Error(messages[data.error ?? ''] || gameProblemText(data.error) || gifSendProblemText(data.error) || 'Could not complete that action. Please try again.'), { code: data.error });
   }
   return data as T;
 }
@@ -109,7 +138,7 @@ const PhotoBubble: React.FC<{ photo: NonNullable<SignalMessage['photo']>; clock:
   return <p className="flex min-h-9 items-center gap-1.5 text-[length:calc(14px_*_var(--fs,1))]"><Camera className="h-4 w-4" aria-hidden="true" /> {card.label}</p>;
 };
 
-export const SignalsConversation: React.FC<SignalsConversationProps> = ({ pairId, partner, partnerId, isSoundMuted = false, onBack, onEnd }) => {
+export const SignalsConversation: React.FC<SignalsConversationProps> = ({ pairId, partner, partnerId, liveAt = null, isSoundMuted = false, nsfwPreference = 'hide', onOpenSettings, onBack, onEnd }) => {
   const [messages, setMessages] = useState<SignalMessage[]>([]);
   const [draft, setDraft] = useState('');
   const [loading, setLoading] = useState(true);
@@ -117,6 +146,20 @@ export const SignalsConversation: React.FC<SignalsConversationProps> = ({ pairId
   const [pending, setPending] = useState<PendingMessage[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [ended, setEnded] = useState(false);
+  /** The server refused to show this conversation (a block either way, or a suspension). Shown as its own state, never as an empty chat. */
+  const [unavailable, setUnavailable] = useState(false);
+  const unavailableRef = useRef(false);
+  /** Where the next, older page starts (null when the whole history is already loaded). */
+  const [olderCursor, setOlderCursor] = useState<string | null>(null);
+  const olderCursorRef = useRef<string | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [olderError, setOlderError] = useState(false);
+  const olderBusy = useRef(false);
+  /** Set just before older messages are added at the top: the thread keeps the reader's place instead of jumping. */
+  const prepended = useRef(false);
+  const restoreScroll = useRef<{ height: number; top: number } | null>(null);
+  const activePair = useRef(pairId);
+  activePair.current = pairId;
   const [replyingTo, setReplyingTo] = useState<SignalMessage | null>(null);
   /** Message whose Reply / reaction actions are open (tap or Enter on the bubble). */
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -131,6 +174,16 @@ export const SignalsConversation: React.FC<SignalsConversationProps> = ({ pairId
   const [photoSending, setPhotoSending] = useState(false);
   const [photoError, setPhotoError] = useState<string | null>(null);
   const [viewingPhoto, setViewingPhoto] = useState<string | null>(null);
+  const [gifOpen, setGifOpen] = useState(false);
+  const [stickersOpen, setStickersOpen] = useState(false);
+  const [cardsOpen, setCardsOpen] = useState(false);
+  const [testsOpen, setTestsOpen] = useState(false);
+  const [gameOpen, setGameOpen] = useState(false);
+  /** Games with a guess on its way, and the reason a guess did not go through. */
+  const [guessing, setGuessing] = useState<Set<string>>(() => new Set());
+  const [guessErrors, setGuessErrors] = useState<Record<string, string>>({});
+  /** Set the instant a guess starts, before any state update, so a quick second tap cannot send another. */
+  const guessBusy = useRef(new Set<string>());
   const [closedPhotos, setClosedPhotos] = useState<Set<string>>(() => new Set());
   const [clock, setClock] = useState(() => Date.now());
   const photoInputRef = useRef<HTMLInputElement>(null);
@@ -159,37 +212,89 @@ export const SignalsConversation: React.FC<SignalsConversationProps> = ({ pairId
   soundMutedRef.current = isSoundMuted;
   const userId = auth?.currentUser?.uid;
   const partnerName = partner?.displayName?.trim() || 'Anonymous member';
+  // Their Current Vibe in the header only (never on messages), and only if the server says this member may see it.
+  const partnerVibe = useMemberVibe(partnerId);
   const { height: viewportHeight, offsetTop: viewportTop } = useVisualViewport();
   const coarsePointer = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches;
   // On phones the keyboard overlays the page (iOS), so lift the conversation to the visible area while typing.
   const lifted = coarsePointer && composerFocused && viewportHeight !== null;
-  const chrome = 'var(--header-h) - env(safe-area-inset-top) - var(--tabbar-h)';
+  // What the conversation gives up to the rest of the page: the app header and top safe area (none when the header is hidden on a
+  // phone, see index.css) and the bottom tab bar.
+  const chrome = 'var(--chat-top-chrome) - var(--tabbar-h)';
+
+  const markUnavailable = useCallback(() => {
+    unavailableRef.current = true;
+    setUnavailable(true);
+    setMessages([]);
+    setError(null);
+  }, []);
 
   const loadMessages = useCallback(async (quiet = false) => {
+    // Once the server has said "not available", polling stops asking; "Try again" lifts it.
+    if (unavailableRef.current && quiet) return;
     if (!quiet) setLoading(true);
     try {
-      // After the first load, a poll asks only for messages that are new or changed (a reaction) since the cursor.
+      // The first read is always the NEWEST page. After that, a poll asks only for messages that are new or changed (a reaction)
+      // since the cursor. Older messages come from loadOlder, a page at a time.
       const since = quiet && cursor.current ? `&after=${encodeURIComponent(cursor.current)}` : '';
-      const result = await request<{ messages: SignalMessage[]; cursor?: string | null }>(
-        `/api/signals?view=messages&pairId=${encodeURIComponent(pairId)}${since}`
+      const size = since ? '' : `&limit=${MESSAGE_PAGE_SIZE}`;
+      const result = await request<{ messages: SignalMessage[]; cursor?: string | null; olderCursor?: string | null; more?: boolean }>(
+        `/api/signals?view=messages&pairId=${encodeURIComponent(pairId)}${since}${size}`
       );
+      if (activePair.current !== pairId) return;
       const next = Array.isArray(result.messages) ? result.messages : [];
       cursor.current = newerCursor(cursor.current, result.cursor);
       if (!loadedOnce.current) {
         loadedOnce.current = true;
         lastMessageId.current = next.length ? next[next.length - 1].id : '';
+        olderCursorRef.current = typeof result.olderCursor === 'string' ? result.olderCursor : null;
+        setOlderCursor(olderCursorRef.current);
       }
+      unavailableRef.current = false;
+      setUnavailable(false);
       setMessages((current) => (loadedOnce.current && current.length ? mergeMessages(current, next) : next));
       setError(null);
       setEnded(false);
+      // A catch-up that found a lot of changes says there is more: ask again at once instead of waiting for the next poll.
+      if (result.more === true && since) void loadMessages(true);
     } catch (err) {
+      if ((err as { code?: string } | null)?.code === 'conversation_unavailable') { markUnavailable(); return; }
       const message = err instanceof Error ? err.message : 'Could not load messages.';
       if (message.toLowerCase().includes('ended')) setEnded(true);
       setError(message);
     } finally {
       if (!quiet) setLoading(false);
     }
-  }, [pairId]);
+  }, [pairId, markUnavailable]);
+
+  /** Loads the page of messages just older than what is shown, keeping the reader's place. Safe to call again while one is out. */
+  const loadOlder = useCallback(async () => {
+    const before = olderCursorRef.current;
+    if (!before || olderBusy.current) return;
+    olderBusy.current = true;
+    setLoadingOlder(true);
+    setOlderError(false);
+    try {
+      const result = await request<{ messages: SignalMessage[]; olderCursor?: string | null }>(
+        `/api/signals?view=messages&pairId=${encodeURIComponent(pairId)}&limit=${MESSAGE_PAGE_SIZE}&before=${encodeURIComponent(before)}`
+      );
+      if (activePair.current !== pairId) return;
+      const older = Array.isArray(result.messages) ? result.messages : [];
+      const el = listRef.current;
+      if (el && older.length) restoreScroll.current = { height: el.scrollHeight, top: el.scrollTop };
+      prepended.current = older.length > 0;
+      // Merged by id and ordered by time, so a message that a poll already brought in is never shown twice.
+      setMessages((current) => mergeMessages(current, older));
+      olderCursorRef.current = typeof result.olderCursor === 'string' ? result.olderCursor : null;
+      setOlderCursor(olderCursorRef.current);
+    } catch (err) {
+      if ((err as { code?: string } | null)?.code === 'conversation_unavailable') markUnavailable();
+      else setOlderError(true);
+    } finally {
+      olderBusy.current = false;
+      setLoadingOlder(false);
+    }
+  }, [pairId, markUnavailable]);
 
   // Polls only while someone is around: a hidden or idle tab stops asking, and coming back makes one quiet catch-up read
   // (it asks only for what changed since the cursor) before the polling resumes.
@@ -240,11 +345,17 @@ export const SignalsConversation: React.FC<SignalsConversationProps> = ({ pairId
   useEffect(() => {
     if (!tabVisible || !userId) return;
     const newestIncoming = [...messages].reverse().find((m) => m.senderId !== userId);
-    if (!newestIncoming || markedThrough.current === newestIncoming.id) return;
-    markedThrough.current = newestIncoming.id;
-    request('/api/signals', { action: 'mark-read', pairId, throughMessageId: newestIncoming.id }).catch(() => {
+    // A guess at the member's own Two Truths and a Lie also counts as one unread, and it is not a message: when one has been answered
+    // the conversation is marked read again (through the newest message if the other person never wrote), so that unread cannot stay.
+    const answeredMine = messages.filter((m) => m.senderId === userId && m.game?.status === 'complete').length;
+    const through = newestIncoming ?? (answeredMine > 0 ? messages[messages.length - 1] : undefined);
+    if (!through) return;
+    const key = `${through.id}:${answeredMine}`;
+    if (markedThrough.current === key) return;
+    markedThrough.current = key;
+    request('/api/signals', { action: 'mark-read', pairId, throughMessageId: through.id }).catch(() => {
       // Not marked: allow the next poll to try again.
-      if (markedThrough.current === newestIncoming.id) markedThrough.current = null;
+      if (markedThrough.current === key) markedThrough.current = null;
     });
   }, [messages, tabVisible, userId, pairId]);
 
@@ -255,6 +366,33 @@ export const SignalsConversation: React.FC<SignalsConversationProps> = ({ pairId
     stickToBottom.current = true;
     setHasUnseen(false);
   }, []);
+
+  // Swiping or tapping Reply: focus the message box, keep the latest message in view, and offer a one-tap fallback if the browser
+  // will not raise the keyboard on its own (see hooks/useComposerFocus.ts).
+  const composerFocus = useComposerFocus(textareaRef, {
+    coarsePointer: Boolean(coarsePointer),
+    afterFocus: () => {
+      if (stickToBottom.current) scrollToBottom(false);
+      textareaRef.current?.scrollIntoView?.({ block: 'nearest' });
+    },
+  }) ;
+
+  // The inbox listener saw new activity from the other member: read it now. A read that overlaps a poll is harmless (the merge is by id).
+  useEffect(() => {
+    if (liveAt === null || !loadedOnce.current || document.visibilityState !== 'visible') return;
+    void loadMessages(true);
+  }, [liveAt, loadMessages]);
+
+  // Chime when a Two Truths and a Lie of the member's own is answered while they are here (answers already there stay silent).
+  const answeredSeen = useRef<Set<string> | null>(null);
+  useEffect(() => {
+    if (!loadedOnce.current) return;
+    const answered = messages.filter((m) => m.senderId === userId && m.game?.status === 'complete').map((m) => m.id);
+    if (answeredSeen.current === null) { answeredSeen.current = new Set(answered); return; }
+    const fresh = answered.filter((id) => !answeredSeen.current!.has(id));
+    fresh.forEach((id) => answeredSeen.current!.add(id));
+    if (fresh.length && !soundMutedRef.current) soundEffects.playMessageReceived();
+  }, [messages, userId]);
 
   // Chime when the other member's message arrives (the list is polled); existing history stays silent.
   useEffect(() => {
@@ -269,11 +407,29 @@ export const SignalsConversation: React.FC<SignalsConversationProps> = ({ pairId
     const grew = thread.length > lastCount.current;
     const first = lastCount.current === 0;
     lastCount.current = thread.length;
+    // Older messages were added at the top: put the reader back where they were, and do not call them "new messages".
+    if (prepended.current) {
+      prepended.current = false;
+      const saved = restoreScroll.current;
+      restoreScroll.current = null;
+      const el = listRef.current;
+      if (saved && el) el.scrollTop = saved.top + (el.scrollHeight - saved.height);
+      return;
+    }
     if (!grew) return;
     if (first || stickToBottom.current || lastOwnSend.current) scrollToBottom(!first);
     else setHasUnseen(true);
     lastOwnSend.current = false;
   }, [thread.length, scrollToBottom]);
+
+  // The older-page bookkeeping is only for the render that adds those messages. If that render added nothing new (the page held only
+  // messages already on screen), the thread did not grow and the effect above did not run, so clear it here: a stale flag would
+  // otherwise swallow the scroll handling and the "New messages" notice of the next message that really arrives. (It runs after the
+  // effect above, which has already used the flag when the thread did grow.)
+  useLayoutEffect(() => {
+    prepended.current = false;
+    restoreScroll.current = null;
+  }, [messages]);
 
   // Opening the keyboard shrinks the list; keep the newest message in view if the reader was there.
   useEffect(() => {
@@ -360,7 +516,9 @@ export const SignalsConversation: React.FC<SignalsConversationProps> = ({ pairId
         action: 'send-message',
         pairId,
         messageId: item.id,
-        text: item.text,
+        // A GIF goes by its GIPHY id only; the server finds the picture and its address itself.
+        // A Comfort Card goes by its id alone; the server supplies the question.
+        ...(item.challenge ? { kind: 'game', game: item.challenge } : item.cardId ? { kind: 'card', cardId: item.cardId } : item.stickerId ? { kind: 'sticker', stickerId: item.stickerId } : item.gif ? { kind: 'gif', gifId: item.gif.id } : { text: item.text }),
         ...(item.replyTo ? { replyTo: { messageId: item.replyTo.messageId, text: item.replyTo.text, sender: item.replyTo.sender } } : {}),
       });
       setMessages((current) => mergeMessages(current, [result]));
@@ -398,6 +556,149 @@ export const SignalsConversation: React.FC<SignalsConversationProps> = ({ pairId
     if (!soundMutedRef.current) soundEffects.playMessageSent();
     setPending((list) => [...list, item]);
     setDraft('');
+    setReplyingTo(null);
+    setError(null);
+    enqueue(item);
+  };
+
+  /** Sends the chosen Comfort Card as a message. It shows at once, marked "Sending…", and goes through the same outbox as text. */
+  const sendCard = (card: ComfortCard) => {
+    if (ended) return;
+    const reply = replyingTo;
+    const item: PendingMessage = {
+      id: crypto.randomUUID(),
+      text: card.question,
+      cardId: card.id,
+      replyTo: reply
+        ? { messageId: reply.id, text: reply.text, sender: reply.senderId === userId ? 'self' : 'partner', senderId: reply.senderId }
+        : null,
+      status: 'sending',
+      retryable: true,
+      createdAt: Date.now(),
+    };
+    lastOwnSend.current = true;
+    stickToBottom.current = true;
+    if (!soundMutedRef.current) soundEffects.playMessageSent();
+    setCardsOpen(false);
+    setPending((list) => [...list, item]);
+    setReplyingTo(null);
+    setError(null);
+    enqueue(item);
+  };
+
+  /** Sends a Two Truths and a Lie challenge. It shows at once, marked "Sending...", and goes through the same outbox as text. */
+  const sendGame = (challenge: Challenge) => {
+    if (ended) return;
+    const item: PendingMessage = {
+      id: crypto.randomUUID(),
+      text: '✨ Two Truths and a Lie',
+      challenge,
+      replyTo: null,
+      status: 'sending',
+      retryable: true,
+      createdAt: Date.now(),
+    };
+    lastOwnSend.current = true;
+    stickToBottom.current = true;
+    if (!soundMutedRef.current) soundEffects.playMessageSent();
+    setGameOpen(false);
+    setPending((list) => [...list, item]);
+    setError(null);
+    enqueue(item);
+  };
+
+  /** Sends the chosen NSFW Card. Same outbox as a Comfort Card; its text is the neutral line, never the question. */
+  const sendNsfwCard = (card: NsfwCard) => {
+    if (ended || nsfwPreference === 'hide') return;
+    const reply = replyingTo;
+    const item: PendingMessage = {
+      id: crypto.randomUUID(),
+      text: NSFW_CARD_TEXT,
+      cardId: card.id,
+      replyTo: reply
+        ? { messageId: reply.id, text: reply.text, sender: reply.senderId === userId ? 'self' : 'partner', senderId: reply.senderId }
+        : null,
+      status: 'sending',
+      retryable: true,
+      createdAt: Date.now(),
+    };
+    lastOwnSend.current = true;
+    stickToBottom.current = true;
+    if (!soundMutedRef.current) soundEffects.playMessageSent();
+    setCardsOpen(false);
+    setPending((list) => [...list, item]);
+    setReplyingTo(null);
+    setError(null);
+    enqueue(item);
+  };
+
+  /** Records the recipient's one guess. The server answers with the finished card (the answer is only sent back with it). */
+  const guessGame = async (message: SignalMessage, index: number) => {
+    if (ended || guessBusy.current.has(message.id)) return;
+    guessBusy.current.add(message.id);
+    setGuessing((current) => new Set(current).add(message.id));
+    setGuessErrors(({ [message.id]: _gone, ...rest }) => rest);
+    try {
+      const result = await request<{ game?: unknown }>('/api/signals', { action: 'guess-game', pairId, messageId: message.id, guess: index });
+      const game = parseGame(result.game);
+      if (game) setMessages((current) => current.map((m) => (m.id === message.id ? { ...m, game } : m)));
+    } catch (err) {
+      const code = (err as { code?: string }).code;
+      // Already answered (another tab, or a retry that went through): show what the server has instead of a failure.
+      if (code === 'game_already_answered') void loadMessages(true);
+      setGuessErrors((current) => ({ ...current, [message.id]: err instanceof Error ? err.message : 'Could not send your guess. Please try again.' }));
+    } finally {
+      guessBusy.current.delete(message.id);
+      setGuessing((current) => { const next = new Set(current); next.delete(message.id); return next; });
+    }
+  };
+
+  /** Sends the chosen GIF as a message. It shows at once, marked "Sending…", and goes through the same outbox as text. */
+  const sendGif = (gif: GifInfo) => {
+    if (ended) return;
+    const reply = replyingTo;
+    const item: PendingMessage = {
+      id: crypto.randomUUID(),
+      text: 'GIF',
+      gif,
+      replyTo: reply
+        ? { messageId: reply.id, text: reply.text, sender: reply.senderId === userId ? 'self' : 'partner', senderId: reply.senderId }
+        : null,
+      status: 'sending',
+      retryable: true,
+      createdAt: Date.now(),
+    };
+    lastOwnSend.current = true;
+    stickToBottom.current = true;
+    if (!soundMutedRef.current) soundEffects.playMessageSent();
+    setGifOpen(false);
+    setPending((list) => [...list, item]);
+    setReplyingTo(null);
+    setError(null);
+    enqueue(item);
+  };
+
+  /** Sends the chosen sticker by its id alone. It shows at once as the sticker, marked "Sending…", and goes through the same outbox as text. */
+  const sendSticker = (sticker: Sticker) => {
+    if (ended) return;
+    const reply = replyingTo;
+    const item: PendingMessage = {
+      id: crypto.randomUUID(),
+      text: STICKER_TEXT,
+      stickerId: sticker.id,
+      replyTo: reply
+        ? { messageId: reply.id, text: reply.text, sender: reply.senderId === userId ? 'self' : 'partner', senderId: reply.senderId }
+        : null,
+      status: 'sending',
+      retryable: true,
+      createdAt: Date.now(),
+    };
+    rememberSticker(sticker.id);
+    lastOwnSend.current = true;
+    stickToBottom.current = true;
+    if (!soundMutedRef.current) soundEffects.playMessageSent();
+    setStickersOpen(false);
+    setPending((list) => [...list, item]);
     setReplyingTo(null);
     setError(null);
     enqueue(item);
@@ -465,7 +766,7 @@ export const SignalsConversation: React.FC<SignalsConversationProps> = ({ pairId
             : { height: `calc(${viewportHeight ? `${viewportHeight}px` : '100dvh'} - ${chrome})` }
         }
       >
-        <header className="flex shrink-0 items-center gap-2.5 border-b border-line px-3 py-2">
+        <header className="flex shrink-0 items-center gap-2.5 border-b border-line px-3 pb-2" style={{ paddingTop: 'calc(0.5rem + var(--chat-safe-top, 0px))' }}>
           <button type="button" onClick={onBack} aria-label="Back to Signals" className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-muted transition hover:text-fg">
             <ArrowLeft className="h-5 w-5" />
           </button>
@@ -473,7 +774,10 @@ export const SignalsConversation: React.FC<SignalsConversationProps> = ({ pairId
             ? <MemberAvatar memberId={partnerId} avatar={partner?.avatar} seed={pairId} name={partnerName} className="h-9 w-9" />
             : <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-lavender/20 bg-plum/30 text-lavender"><MessageCircle className="h-4 w-4" /></div>}
           <div className="min-w-0 flex-1">
-            <h1 className="truncate text-[length:calc(15px_*_var(--fs,1))] font-semibold leading-tight text-fg" title={partnerName}>{partnerName}</h1>
+            <div className="flex min-w-0 items-center gap-1.5">
+              <h1 className="min-w-0 truncate text-[length:calc(15px_*_var(--fs,1))] font-semibold leading-tight text-fg" title={partnerName}>{partnerName}</h1>
+              {partnerVibe && <VibeChip vibe={partnerVibe} className="shrink-0" />}
+            </div>
             <p className="truncate text-[length:calc(11px_*_var(--fs,1))] leading-tight text-subtle">{ended ? 'Connection ended' : 'Private conversation · just the two of you'}</p>
           </div>
           <button type="button" onClick={() => void loadMessages()} disabled={loading} aria-label="Refresh messages" className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-muted transition hover:text-fg disabled:opacity-50">
@@ -517,6 +821,8 @@ export const SignalsConversation: React.FC<SignalsConversationProps> = ({ pairId
               const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
               stickToBottom.current = atBottom;
               if (atBottom) setHasUnseen(false);
+              // Scrolling up to the top brings in the next older page.
+              if (el.scrollTop < 120 && olderCursorRef.current) void loadOlder();
             }}
             className="h-full overflow-y-auto overscroll-contain px-3 py-2"
             aria-live="polite"
@@ -526,25 +832,48 @@ export const SignalsConversation: React.FC<SignalsConversationProps> = ({ pairId
               <div className="flex h-full min-h-40 items-center justify-center gap-2 text-sm text-muted">
                 <LoaderCircle className="h-4 w-4 animate-spin text-berry" /> Opening your conversation…
               </div>
+            ) : unavailable ? (
+              <div role="status" data-testid="conversation-unavailable" className="flex h-full min-h-40 flex-col items-center justify-center px-6 text-center">
+                <p className="text-sm font-semibold text-fg">This conversation isn’t available right now</p>
+                <p className="mt-1 max-w-xs text-xs leading-relaxed text-muted">It can’t be opened at the moment. Nothing has been deleted. If this keeps happening, you can contact support.</p>
+                <div className="mt-3 flex gap-2">
+                  <button type="button" onClick={() => { unavailableRef.current = false; void loadMessages(); }} className="btn btn-secondary btn-sm">Try again</button>
+                  <button type="button" onClick={onBack} className="btn btn-secondary btn-sm">Back to Signals</button>
+                </div>
+              </div>
             ) : thread.length === 0 ? (
               <div className="flex h-full min-h-40 flex-col items-center justify-center px-4 text-center">
                 <p className="text-sm font-medium text-fg">A quiet little beginning</p>
                 <p className="mt-1 max-w-xs text-xs leading-relaxed text-muted">Say hello to {partnerName} when you're ready. There's no need to rush.</p>
               </div>
             ) : (
-              thread.map((message, index) => {
+              <>
+              {olderCursor && (
+                <div className="flex justify-center pb-2">
+                  <button type="button" onClick={() => void loadOlder()} disabled={loadingOlder} data-testid="load-earlier" className="flex items-center gap-1.5 rounded-full border border-line bg-raised/80 px-3 py-1.5 text-xs font-semibold text-muted transition hover:text-fg disabled:opacity-60">
+                    {loadingOlder ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : null}
+                    {olderError ? 'Couldn’t load earlier messages. Tap to retry' : loadingOlder ? 'Loading earlier messages…' : 'Load earlier messages'}
+                  </button>
+                </div>
+              )}
+              {thread.map((message, index) => {
                 const mine = message.senderId === userId;
                 const unsent = Boolean(message.pending);
                 const sameSenderAsPrev = index > 0 && thread[index - 1].senderId === message.senderId;
                 const open = activeId === message.id;
+                // A GIF stands alone on the conversation background, with no coloured bubble. One that answers another message keeps its bubble,
+                // because the quoted message needs a surface to sit on.
+                const bareGif = message.kind === 'gif' && Boolean(message.gif) && !message.replyTo;
+                // A sticker stands alone the same way (transparent picture, no coloured bubble) unless it answers a message.
+                const bareSticker = message.kind === 'sticker' && Boolean(message.sticker) && !message.replyTo;
                 const toggleActive = () => setActiveId((current) => (current === message.id ? null : message.id));
                 return (
                   <div key={message.id} className={`flex ${mine ? 'justify-end' : 'justify-start'} ${index === 0 ? '' : sameSenderAsPrev ? 'mt-0.5' : 'mt-2'}`}>
-                    <div className={`flex min-w-0 max-w-[82%] flex-col sm:max-w-[75%] ${mine ? 'items-end' : 'items-start'}`}>
+                    <div className={`flex min-w-0 flex-col ${message.kind === 'game' && message.game ? 'w-full max-w-[min(22rem,96%)]' : 'max-w-[82%] sm:max-w-[75%]'} ${mine ? 'items-end' : 'items-start'}`}>
                       <SwipeToReply
                         disabled={ended || unsent}
                         className="max-w-full"
-                        onReply={() => { setReplyingTo(message); setActiveId(null); textareaRef.current?.focus(); }}
+                        onReply={() => { setReplyingTo(message); setActiveId(null); composerFocus.requestFocus(); }}
                       >
                       <div
                         role="button"
@@ -555,16 +884,49 @@ export const SignalsConversation: React.FC<SignalsConversationProps> = ({ pairId
                         onKeyDown={(event) => {
                           if (!unsent && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); toggleActive(); }
                         }}
-                        className={`${unsent ? 'opacity-70' : ''} min-w-0 max-w-full cursor-pointer rounded-2xl px-3 py-1.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-berry/60 ${mine ? 'rounded-br-md bg-berry text-ink' : 'rounded-bl-md border border-line bg-raised text-fg'}`}
+                        className={`${unsent ? 'opacity-70' : ''} min-w-0 max-w-full cursor-pointer rounded-2xl text-left outline-none focus-visible:ring-2 focus-visible:ring-berry/60 ${message.kind === 'game' && message.game ? 'w-full' : (bareGif || bareSticker) ? '' : `px-3 py-1.5 ${mine ? 'rounded-br-md bg-berry text-ink' : 'rounded-bl-md border border-line bg-raised text-fg'}`}`}
                       >
                         {message.replyTo && (
-                          <div className={`mb-1 rounded-md border-l-2 px-2 py-0.5 text-[length:calc(11px_*_var(--fs,1))] leading-snug ${mine ? 'border-ink/40 bg-ink/10 text-ink/80' : 'border-lavender bg-surface/70 text-muted'}`}>
-                            <p className="font-semibold">{message.replyTo.senderId === userId ? 'You' : partnerName}</p>
-                            <p className="line-clamp-1 [overflow-wrap:anywhere]">{message.replyTo.text}</p>
-                          </div>
+                          <ReplyQuote tone={mine ? 'accent' : 'raised'} author={message.replyTo.senderId === userId ? 'You' : partnerName} text={message.replyTo.text} />
                         )}
-                        <div className="flex flex-wrap items-end justify-end gap-x-2">
-                          {message.photo ? (
+                        <div className={(bareGif || bareSticker) ? `flex flex-col gap-0.5 ${mine ? 'items-end' : 'items-start'}` : 'flex flex-wrap items-end justify-end gap-x-2'}>
+                          {message.kind === 'game' && message.game ? (
+                            <TwoTruthsCard
+                              game={message.game}
+                              mine={mine}
+                              partnerName={partnerName}
+                              pending={unsent}
+                              guessing={guessing.has(message.id)}
+                              error={guessErrors[message.id]}
+                              time={formatTime(message.createdAt)}
+                              onGuess={(index) => void guessGame(message, index)}
+                            />
+                          ) : message.kind === 'test' && message.test ? (
+                            <TestInviteBubble messageId={message.id} testId={message.test.id} mine={mine} invitedBy={mine ? 'you' : partnerName} time={formatTime(message.createdAt)} />
+                          ) : message.kind === 'card' && message.card?.deck === 'nsfw' ? (
+                            <NsfwCardBubble
+                              card={message.card}
+                              preference={nsfwPreference}
+                              mine={mine}
+                              canAnswer={!ended}
+                              pending={unsent}
+                              time={formatTime(message.createdAt)}
+                              onOpenSettings={onOpenSettings}
+                              onAnswer={() => { setReplyingTo(message); setActiveId(null); composerFocus.requestFocus(); }}
+                            />
+                          ) : message.kind === 'card' && message.card ? (
+                            <ComfortCardBubble
+                              card={{ category: message.card.category as ComfortCard['category'], question: message.text }}
+                              canAnswer={!ended}
+                              pending={unsent}
+                              time={formatTime(message.createdAt)}
+                              onAnswer={() => { setReplyingTo(message); setActiveId(null); composerFocus.requestFocus(); }}
+                            />
+                          ) : message.kind === 'sticker' && message.sticker ? (
+                            <StickerBubble id={message.sticker.id} />
+                          ) : message.kind === 'gif' && message.gif ? (
+                            <GifBubble gif={message.gif} mine={mine} bare={bareGif} />
+                          ) : message.photo ? (
                             <PhotoBubble
                               photo={message.photo}
                               clock={clock}
@@ -574,7 +936,7 @@ export const SignalsConversation: React.FC<SignalsConversationProps> = ({ pairId
                           ) : (
                           <p className="min-w-0 max-w-full flex-auto whitespace-pre-wrap [overflow-wrap:anywhere] text-[length:calc(15px_*_var(--fs,1))] leading-snug">{message.text}</p>
                           )}
-                          {message.createdAt && <span className={`ml-auto translate-y-px select-none text-[length:calc(10px_*_var(--fs,1))] leading-snug tabular-nums ${mine ? 'text-ink/60' : 'text-subtle'}`}>{formatTime(message.createdAt)}</span>}
+                          {message.createdAt && !(message.kind === 'card' && message.card) && !(message.kind === 'test' && message.test) && !(message.kind === 'game' && message.game) && <span className={`${(bareGif || bareSticker) ? '' : 'ml-auto translate-y-px'} select-none text-[length:calc(10px_*_var(--fs,1))] leading-snug tabular-nums ${(bareGif || bareSticker) ? 'text-muted' : mine ? 'text-ink/60' : 'text-subtle'}`}>{formatTime(message.createdAt)}</span>}
                         </div>
                       </div>
                       </SwipeToReply>
@@ -605,7 +967,7 @@ export const SignalsConversation: React.FC<SignalsConversationProps> = ({ pairId
                           ))}
                           {open && !ended && (
                             <>
-                              <button type="button" onClick={() => { setReplyingTo(message); setActiveId(null); textareaRef.current?.focus(); }} aria-label="Reply to message" className="flex h-8 items-center gap-1 rounded-full px-2 text-[length:calc(11px_*_var(--fs,1))] text-muted transition hover:bg-raised hover:text-fg">
+                              <button type="button" onClick={() => { setReplyingTo(message); setActiveId(null); composerFocus.requestFocus(); }} aria-label="Reply to message" className="flex h-8 items-center gap-1 rounded-full px-2 text-[length:calc(11px_*_var(--fs,1))] text-muted transition hover:bg-raised hover:text-fg">
                                 <Reply className="h-3.5 w-3.5" /> Reply
                               </button>
                               {QUICK_REACTIONS.map((emoji) => {
@@ -621,7 +983,8 @@ export const SignalsConversation: React.FC<SignalsConversationProps> = ({ pairId
                     </div>
                   </div>
                 );
-              })
+              })}
+              </>
             )}
           </div>
           {hasUnseen && (
@@ -643,41 +1006,67 @@ export const SignalsConversation: React.FC<SignalsConversationProps> = ({ pairId
             This connection has ended. Messaging is now closed.
             <button type="button" onClick={onBack} className="ml-2 font-semibold text-berry underline underline-offset-4">Back to Signals</button>
           </div>
+        ) : unavailable ? (
+          <div className="shrink-0 border-t border-line bg-raised/60 p-3 text-center text-xs text-muted">Messaging is paused while this conversation isn’t available.</div>
         ) : (
-          <div className="shrink-0 border-t border-line bg-ink px-3 pb-2 pt-2">
+          <div className="shrink-0 border-t border-line bg-ink px-3 pb-1 pt-2">
             {replyingTo && (
               <div className="mb-1.5 flex items-center gap-2 rounded-xl border border-line bg-raised/70 px-3 py-1.5">
                 <Reply className="h-4 w-4 shrink-0 text-lavender" />
                 <div className="min-w-0 flex-1">
                   <p className="text-[length:calc(10px_*_var(--fs,1))] font-semibold text-muted">Replying to {replyingTo.senderId === userId ? 'yourself' : partnerName}</p>
                   <p className="truncate text-xs text-fg">{replyingTo.text}</p>
+                  {composerFocus.needsTap && (
+                    <button type="button" onMouseDown={(event) => event.preventDefault()} onClick={composerFocus.tapToType} className="mt-0.5 text-[length:calc(11px_*_var(--fs,1))] font-semibold text-berry underline underline-offset-2">
+                      Tap to type your reply
+                    </button>
+                  )}
                 </div>
                 <button type="button" onClick={() => setReplyingTo(null)} aria-label="Cancel reply" className="flex h-8 w-8 items-center justify-center rounded-full text-muted hover:text-fg"><X className="h-4 w-4" /></button>
               </div>
             )}
-            <form onSubmit={sendMessage} className="flex items-end gap-2">
-              <label className="sr-only" htmlFor="signals-message">Your message</label>
-              <textarea
-                ref={textareaRef}
-                id="signals-message"
-                value={draft}
-                onChange={(event) => setDraft(event.target.value.slice(0, 1000))}
-                onFocus={() => setComposerFocused(true)}
-                onBlur={() => setComposerFocused(false)}
-                onKeyDown={handleComposerKey}
-                enterKeyHint={coarsePointer ? 'enter' : 'send'}
-                placeholder="Write a message…"
-                rows={1}
-                maxLength={1000}
-                className="max-h-28 min-h-10 min-w-0 flex-1 resize-none rounded-2xl border border-line bg-raised px-3.5 py-2 text-[length:calc(15px_*_var(--fs,1))] leading-snug text-fg outline-none placeholder:text-subtle focus:border-berry/60"
-              />
-              <input ref={photoInputRef} type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => void choosePhoto(event)} className="hidden" tabIndex={-1} aria-hidden="true" />
-              <button type="button" onClick={() => photoInputRef.current?.click()} onMouseDown={(event) => event.preventDefault()} aria-label="Send a timed photo" className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-line bg-raised text-muted transition hover:text-fg">
-                <ImagePlus className="h-[18px] w-[18px]" />
-              </button>
-              <button type="submit" disabled={!draft.trim()} onMouseDown={(event) => event.preventDefault()} aria-label="Send message" className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-berry text-ink transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40">
-                <Send className="h-4 w-4" />
-              </button>
+            <form onSubmit={sendMessage} className="flex flex-col gap-0.5">
+              <div className="flex items-end gap-2">
+                <label className="sr-only" htmlFor="signals-message">Your message</label>
+                <textarea
+                  ref={textareaRef}
+                  id="signals-message"
+                  value={draft}
+                  onChange={(event) => { setDraft(event.target.value.slice(0, 1000)); composerFocus.dismissHint(); }}
+                  onFocus={() => setComposerFocused(true)}
+                  onBlur={() => { setComposerFocused(false); composerFocus.dismissHint(); }}
+                  onKeyDown={handleComposerKey}
+                  enterKeyHint={coarsePointer ? 'enter' : 'send'}
+                  placeholder="Message..."
+                  rows={1}
+                  maxLength={1000}
+                  className="block max-h-28 min-h-10 min-w-0 flex-1 resize-none rounded-[1.25rem] border border-line bg-raised px-4 py-[9px] text-[length:calc(15px_*_var(--fs,1))] leading-snug text-fg outline-none placeholder:text-subtle focus:border-berry/60"
+                />
+                <button type="submit" disabled={!draft.trim()} onMouseDown={(event) => event.preventDefault()} aria-label="Send message" className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-berry text-ink transition hover:brightness-110 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-fg disabled:cursor-not-allowed disabled:opacity-40">
+                  <Send className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="-ml-1.5 flex flex-nowrap items-center gap-0.5" role="group" aria-label="Attachments">
+                <input ref={photoInputRef} type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => void choosePhoto(event)} className="hidden" tabIndex={-1} aria-hidden="true" />
+                <button type="button" onClick={() => photoInputRef.current?.click()} onMouseDown={(event) => event.preventDefault()} aria-label="Send a timed photo" className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-muted transition hover:bg-raised hover:text-fg active:bg-raised/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-fg">
+                  <ImagePlus className="h-5 w-5" />
+                </button>
+                <button type="button" onClick={() => setGifOpen(true)} onMouseDown={(event) => event.preventDefault()} aria-label="Send a GIF" aria-haspopup="dialog" className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-muted transition hover:bg-raised hover:text-fg active:bg-raised/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-fg">
+                  <GifIcon className="h-5 w-5" />
+                </button>
+                <button type="button" onClick={() => setStickersOpen(true)} onMouseDown={(event) => event.preventDefault()} aria-label="Send a sticker" title="Stickers" aria-haspopup="dialog" className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-muted transition hover:bg-raised hover:text-fg active:bg-raised/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-fg">
+                  <StickersIcon className="h-5 w-5" />
+                </button>
+                <button type="button" onClick={() => setCardsOpen(true)} onMouseDown={(event) => event.preventDefault()} aria-label="Comfort Cards" title="Comfort Cards" aria-haspopup="dialog" className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-lavender transition hover:bg-raised hover:brightness-125 active:bg-raised/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-fg">
+                  <ComfortCardsIcon className="h-5 w-5" />
+                </button>
+                <button type="button" onClick={() => setTestsOpen(true)} onMouseDown={(event) => event.preventDefault()} aria-label="Tests" title="Tests" aria-haspopup="dialog" className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-lavender transition hover:bg-raised hover:brightness-125 active:bg-raised/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-fg">
+                  <TestsIcon className="h-5 w-5" />
+                </button>
+                <button type="button" onClick={() => setGameOpen(true)} onMouseDown={(event) => event.preventDefault()} aria-label="Two Truths and a Lie" title="Two Truths and a Lie" aria-haspopup="dialog" className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-lavender transition hover:bg-raised hover:brightness-125 active:bg-raised/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-fg">
+                  <TwoTruthsIcon className="h-5 w-5" />
+                </button>
+              </div>
             </form>
           </div>
         )}
@@ -685,6 +1074,28 @@ export const SignalsConversation: React.FC<SignalsConversationProps> = ({ pairId
       {photoFile && (
         <TimedPhotoComposer file={photoFile} sending={photoSending} error={photoError} onSend={(timer) => void sendPhoto(timer)} onClose={() => { photoMessageId.current = null; setPhotoFile(null); }} />
       )}
+      {gifOpen && !ended && <GifPicker onSend={sendGif} onClose={() => setGifOpen(false)} />}
+      {stickersOpen && !ended && <StickerPicker onSend={sendSticker} onClose={() => setStickersOpen(false)} />}
+      {testsOpen && !ended && (
+        <TestPicker
+          partnerName={partnerName}
+          onClose={() => setTestsOpen(false)}
+          onInvite={async (testId, messageId) => {
+            try {
+              // The same send-message path as every other message; the invitation then appears in this conversation like any message.
+              const result = await request<SignalMessage>('/api/signals', { action: 'send-message', pairId, kind: 'test', testId, messageId });
+              setMessages((current) => mergeMessages(current, [result]));
+              lastOwnSend.current = true;
+              stickToBottom.current = true;
+              return null;
+            } catch (err) {
+              return err instanceof Error ? err.message : 'Could not send the invitation. Please try again.';
+            }
+          }}
+        />
+      )}
+      {cardsOpen && !ended && <ComfortCardPicker onSend={sendCard} onClose={() => setCardsOpen(false)} nsfwPreference={nsfwPreference} onSendNsfw={sendNsfwCard} onOpenSettings={onOpenSettings ? () => { setCardsOpen(false); onOpenSettings(); } : undefined} />}
+      {gameOpen && !ended && <TwoTruthsCreator onSend={sendGame} onClose={() => setGameOpen(false)} />}
       {viewingPhoto && (
         <TimedPhotoViewer
           key={viewingPhoto}

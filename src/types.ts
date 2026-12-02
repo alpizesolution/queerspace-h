@@ -1,3 +1,6 @@
+import type { GifInfo } from './utils/gif.ts';
+import type { ProfileBackground } from './utils/profileBackground.ts';
+
 export type ChatMode = 'quick' | 'custom' | 'public' | 'community';
 
 export type Intention = 'friendship' | 'dating' | 'casual' | 'deep_talk' | 'open';
@@ -39,6 +42,8 @@ export interface UserPreferences {
   myVibe?: string;
   /** Optional public aesthetic label (e.g. Vintage); not SOGIE. */
   personalStyle?: string;
+  /** The animated galaxy (or own still image) shown behind the member's profile page; absent = the default look. */
+  background?: ProfileBackground | null;
   /** True only after the member explicitly saves their profile. */
   profileComplete?: boolean;
   /** Opt-in (default off): lets chat partners see my age. The age itself is never stored in a readable document. */
@@ -96,6 +101,8 @@ export interface ChatMessage {
   reactions?: MessageReaction[];
   /** The message this one answers, as a short quote. */
   replyTo?: ReplyQuote;
+  /** A Comfort Card: the card's id and category. Its text is always the approved question for that id. */
+  card?: { id: string; category: string };
 }
 
 export interface ReplyQuote {
@@ -121,15 +128,21 @@ export interface CommunityPost {
   author: string;
   authorPronouns: string;
   authorAvatar?: string;
-  category: 'vents' | 'media' | 'friends' | 'advice' | 'general';
+  /** The first three groups are the current choices; the rest are on posts written before Community and Looking For were separated. */
+  category: 'events' | 'media' | 'talk' | 'experiences' | 'vents' | 'friends' | 'advice' | 'general';
   title: string;
   content: string;
   timestamp: number;
+  /** Legacy like count, kept as history. Appreciation is Stardust now. */
   likes: number;
   userLiked?: boolean;
+  /** Stardust on this post, kept by /api/stardust. */
+  stardustCount: number;
   replyCount?: number;
   replies: CommunityReply[];
   tags: string[];
+  /** The author paused connection requests on this post (set through the Signals API). */
+  requestsPaused?: boolean;
 }
 
 export interface PublicRoomMessage {
@@ -147,6 +160,9 @@ export interface PublicRoomMessage {
   replyTo?: RoomQuote;
   /** Reaction counts by type id (see ROOM_REACTIONS); missing means none. */
   reactions?: Record<string, number>;
+  /** A GIPHY GIF; `text` is then just "GIF". Only ever set from approved GIPHY addresses. */
+  kind?: 'gif';
+  gif?: GifInfo;
 }
 
 export interface RoomQuote {

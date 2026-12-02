@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo, lazy, Suspense } from 'react';
 import { Header } from './components/Header.tsx';
 import { Hero } from './components/Hero.tsx';
 import { SafetySection } from './components/SafetySection.tsx';
@@ -22,35 +22,53 @@ import { createNameGate } from './services/pseudonymGate.ts';
 import { getStorageItem, setStorageItem, STORAGE_KEYS } from './utils/storage.ts';
 import { auth, ensureAnonymousAuth, isFirebaseConfigured, logScreenView } from './lib/firebase.ts';
 import { ProfilePage } from './components/ProfilePage.tsx';
+import { ProfileSettingsPage } from './components/ProfileSettingsPage.tsx';
 import { ProfileNavProvider } from './components/ProfileNav.tsx';
 import { isMemberId, profileIdFromSearch } from './utils/profileView.ts';
 import { isPostId, postIdFromSearch } from './utils/communityPostLink.ts';
 import { recordDailyActivity } from './services/activityService.ts';
 import { executeHonestStorageWrite } from './utils/sync-feedback.ts';
-import { saveAnonymousProfile, loadAnonymousProfile, cloudProfileSignature } from './services/profilePersistence.ts';
+import { saveAnonymousProfile, loadAnonymousProfile, cloudProfileSignature, saveBirthDateOnly } from './services/profilePersistence.ts';
+import { requestDurableStorage } from './services/accountLinking.ts';
+import type { ProfileBackground } from './utils/profileBackground.ts';
+import { clearProfileCache } from './services/profileViewService.ts';
+import { clearBackgroundImageCache, pruneBackgroundImages } from './services/profileBackgroundService.ts';
 import { applyFilters, applyProfile, FilterFields, matchPrefsForMode, ProfileFields } from './utils/preferences.ts';
 import { ProfileEditorSheet } from './components/ProfileEditorSheet.tsx';
-import { ProfilePageSheet } from './components/ProfilePageSheet.tsx';
-import { hasUnreadSupportReply } from './services/supportService.ts';
+import { ProfileSetupGate, type ProfileLoadState } from './components/ProfileSetupGate.tsx';
+import { subscribeToUnreadSupportReplies } from './services/supportService.ts';
 import { getMySuspension, RESTRICTED_MESSAGE } from './services/suspensionService.ts';
 import { SuspendedNotice } from './components/SuspendedNotice.tsx';
 import { CheckCircle2, RadioTower } from 'lucide-react';
 import { AgeEligibilityGate } from './components/AgeEligibilityGate.tsx';
 import { calculateAge, isAdultBirthDate } from './utils/ageEligibility.ts';
-import { submitAgeEligibilityReview } from './services/ageReviewService.ts';
+import { submitAgeEligibilityReview, watchAgeReviewClearance } from './services/ageReviewService.ts';
+import { submitUnderageAttempt } from './services/birthdayCorrectionService.ts';
 
 import { AppearanceSettingsModal } from './components/AppearanceSettingsModal.tsx';
 import { BottomNavigation, NavTarget } from './components/BottomNavigation.tsx';
 import { FONT_SIZE_CHOSEN_KEY, FONT_SIZE_KEY, FontSize, isPhoneDevice, resolveFontSize } from './utils/fontSize.ts';
 import { loadNsfwPreference, saveNsfwPreference, type NsfwPreference } from './utils/nsfwPreference.ts';
 import { useSignalsInbox } from './hooks/useSignalsInbox.ts';
+import { useEchoReplyNotices } from './hooks/useEchoReplyNotices.ts';
+import { useEchoNotifications } from './hooks/useEchoNotifications.ts';
+import { totalUnread } from './services/signalsInbox.ts';
 import { useUnreadUpdates } from './hooks/useUnreadUpdates.ts';
 import { WhatsNewSheet } from './components/WhatsNewSheet.tsx';
+import { AboutDeveloperPage } from './components/AboutDeveloperPage.tsx';
+
+type AppView = 'home' | 'searching' | 'chat' | 'public' | 'unsaid' | 'community' | 'signals' | 'about' | 'atlas';
+const ABOUT_PATH = /^\/about\/?$/;
+const ATLAS_PATH = /^\/atlas\/?$/;
+// ATLAS brings its own map library, so it is loaded only when a member opens it.
+const AtlasPage = lazy(() => import('./components/AtlasPage.tsx'));
 
 export default function App() {
-  const [currentView, setCurrentView] = useState<'home' | 'searching' | 'chat' | 'public' | 'unsaid' | 'community' | 'signals'>(() =>
-    /^\/signals\/?$/.test(window.location.pathname) ? 'signals' : 'home'
+  const [currentView, setCurrentView] = useState<AppView>(() =>
+    /^\/signals\/?$/.test(window.location.pathname) ? 'signals' : ABOUT_PATH.test(window.location.pathname) ? 'about' : ATLAS_PATH.test(window.location.pathname) ? 'atlas' : 'home'
   );
+  // Where Back on the Our Story page returns to.
+  const aboutReturnRef = useRef<AppView>('home');
   const [setupModalOpen, setSetupModalOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [whatsNewOpen, setWhatsNewOpen] = useState(false);
@@ -63,7 +81,9 @@ export default function App() {
   );
   const [donationModalOpen, setDonationModalOpen] = useState(false);
   const [supportOpen, setSupportOpen] = useState(false);
-  const [hasSupportReply, setHasSupportReply] = useState(false);
+  const [supportUnread, setSupportUnread] = useState(0);
+  const supportUnreadRef = useRef(0);
+  const supportOpenRef = useRef(false);
   const [suspended, setSuspended] = useState(false);
   const [setupInitialMode, setSetupInitialMode] = useState<'quick' | 'custom'>('quick');
   const [activePartner, setActivePartner] = useState<PartnerProfile | null>(null);
@@ -73,12 +93,14 @@ export default function App() {
     return saved ? JSON.parse(saved) : [];
   });
 
-  const [profileOpen, setProfileOpen] = useState(false);
   const [profileEditOpen, setProfileEditOpen] = useState(false);
+  const [profileSettingsOpen, setProfileSettingsOpen] = useState(false);
   // Another member's (or the member's own) profile page, opened by tapping an avatar or a shared link.
   const [profileMemberId, setProfileMemberId] = useState<string | null>(null);
   const profileOpenRef = useRef(false);
   profileOpenRef.current = profileMemberId !== null;
+  // Profile settings sit on top of the member's own profile page, so they go when that page does.
+  useEffect(() => { if (profileMemberId === null) setProfileSettingsOpen(false); }, [profileMemberId]);
   // One Cosmos post shown on its own, opened from a member's profile or a shared link.
   const [focusPostId, setFocusPostId] = useState<string | null>(null);
   const openProfile = useCallback((memberId: string) => {
@@ -108,7 +130,12 @@ export default function App() {
   }, []);
   useEffect(() => {
     const onPop = (event: PopStateEvent) => {
-      const state = event.state as { qsProfile?: unknown; qsPost?: unknown } | null;
+      const state = event.state as { qsProfile?: unknown; qsPost?: unknown; qsSettings?: unknown } | null;
+      // Profile settings have their own history entry, so Back closes just the settings and lands on the profile.
+      setProfileSettingsOpen(state?.qsSettings === true);
+      // The Our Story page has its own history entry (/about), so Back leaves it and Forward returns to it.
+      const onAbout = (state as { qsAbout?: unknown } | null)?.qsAbout === true;
+      setCurrentView((view) => (onAbout ? 'about' : view === 'about' ? aboutReturnRef.current : view));
       if (typeof state?.qsPost === 'string') {
         setProfileMemberId(null);
         setFocusPostId(state.qsPost);
@@ -160,6 +187,9 @@ export default function App() {
   // A request this member sent was accepted: one banner per acceptance, and the connection to open from it.
   const [acceptedAlert, setAcceptedAlert] = useState<{ pairId: string; name: string | null } | null>(null);
   const [signalsOpenPairId, setSignalsOpenPairId] = useState<string | null>(null);
+  // The Signals conversation that is open (kept when the member visits another section) and whether it is on screen.
+  const [signalsResumePairId, setSignalsResumePairId] = useState<string | null>(null);
+  const [signalsChatVisible, setSignalsChatVisible] = useState(false);
   // A new connection request: one generic banner (no name, no message), and where Signals should open.
   const [requestAlert, setRequestAlert] = useState(false);
   const [signalsStartSection, setSignalsStartSection] = useState<'inbox' | 'requests'>('inbox');
@@ -170,6 +200,11 @@ export default function App() {
     const onSignalsPath = /^\/signals\/?$/.test(window.location.pathname);
     if (currentView === 'signals' && !onSignalsPath) window.history.replaceState(null, '', '/signals');
     else if (currentView !== 'signals' && onSignalsPath) window.history.replaceState(null, '', '/');
+    // Leaving Our Story by any other route (a tab, the logo) drops /about from the address bar too.
+    else if (currentView !== 'about' && ABOUT_PATH.test(window.location.pathname)) window.history.replaceState(null, '', '/');
+    // ATLAS keeps /atlas in the address bar while it is open, and drops it when leaving.
+    if (currentView === 'atlas' && !ATLAS_PATH.test(window.location.pathname)) window.history.replaceState(null, '', '/atlas');
+    else if (currentView !== 'atlas' && ATLAS_PATH.test(window.location.pathname)) window.history.replaceState(null, '', '/');
   }, [currentView]);
   const signalsInbox = useSignalsInbox(
     () => {
@@ -225,9 +260,23 @@ export default function App() {
     };
   });
 
+  // Whether this device's account has been read from the cloud yet. Only matters to a member with no saved profile (see profileSetupRequired).
+  const [profileLoad, setProfileLoad] = useState<ProfileLoadState>(() => (isFirebaseConfigured ? 'loading' : 'ready'));
   const [ageGateOpen, setAgeGateOpen] = useState(() => !isAdultBirthDate(userPrefs.birthDate));
   const [ageRestricted, setAgeRestricted] = useState(() => getStorageItem('queerspace_age_restricted') === 'true');
   const [ageReviewSubmitted, setAgeReviewSubmitted] = useState(() => getStorageItem('queerspace_age_review_requested') === 'true');
+
+  // A locked member waits for the team: when an admin allows another try, the birthday form comes back (once).
+  useEffect(() => {
+    if (!ageRestricted) return;
+    return watchAgeReviewClearance(() => {
+      setAgeRestricted(false);
+      setAgeReviewSubmitted(false);
+      setStorageItem('queerspace_age_restricted', 'false');
+      setStorageItem('queerspace_age_review_requested', 'false');
+      setAgeGateOpen(true);
+    });
+  }, [ageRestricted]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -252,18 +301,28 @@ export default function App() {
   // Initialize anonymous auth session on startup and restore cloud profile if available
   useEffect(() => {
     if (isFirebaseConfigured) {
+      // Ask the browser not to evict this site's data (which holds the sign-in) when storage is tight or the app is left unused.
+      void requestDurableStorage();
       ensureAnonymousAuth()
         .then((user) => {
+          if (!user) setProfileLoad('ready');
           if (user) {
             loadAnonymousProfile().then((res) => {
+              setProfileLoad(res.cloudError ? 'failed' : 'ready');
+              // An adult birthday that only lives on this device goes to the cloud now, on its own. The server decides who may
+              // open profiles from that one field, so it must not wait for a profile save that may never succeed.
+              if (!res.cloudHasBirthDate && isAdultBirthDate(res.prefs.birthDate) && getStorageItem('queerspace_age_restricted') !== 'true') {
+                void saveBirthDateOnly(res.prefs.birthDate).then((saved) => { if (saved) cloudHasBirthDateRef.current = true; });
+              }
               if (!res.fromCloudSuccess) return;
               setUserPrefs(res.prefs);
               nameGate.markHeld(res.cloudDisplayName ?? null);
               setAgeGateOpen(!isAdultBirthDate(res.prefs.birthDate));
               setAgeRestricted(false);
-              cloudSignatureRef.current = cloudProfileSignature(res.prefs, res.blockedPartnerIds ?? []);
-              // A birthday that only lives on this device is sent with the next profile save; the cloud copy is never overwritten.
-              cloudHasBirthDateRef.current = Boolean(res.cloudHasBirthDate);
+              // With no public profile in the cloud yet, nothing counts as already saved, so the next save writes it.
+              cloudSignatureRef.current = res.cloudHasProfile === false ? null : cloudProfileSignature(res.prefs, res.blockedPartnerIds ?? []);
+              // The cloud copy of a birthday is never overwritten.
+              if (res.cloudHasBirthDate) cloudHasBirthDateRef.current = true;
               // Never shrink the blocklist: keep this device's blocks and add any saved in the cloud.
               const cloudBlocked = res.blockedPartnerIds ?? [];
               setBlockedPartnerIds((current) => {
@@ -274,15 +333,11 @@ export default function App() {
               });
             });
             getMySuspension().then((s) => setSuspended(Boolean(s)));
-            hasUnreadSupportReply().then((unread) => {
-              if (!unread) return;
-              setHasSupportReply(true);
-              showToast('The QUEERSPACE Team replied. Open "Chat with us" in the menu or footer.');
-            });
           }
         })
         .catch((err) => {
           console.warn('Firebase anonymous auth setup notice:', err);
+          setProfileLoad('ready');
         });
     }
   }, []);
@@ -302,9 +357,36 @@ export default function App() {
     }, 4000);
   };
 
+  // Replies to the member's own Echoes (Need Advice, Random Thoughts and Uplift): a badge on the Echoes tab, a "new" tag on the post, and a toast.
+  // Replies are anonymous, so the notice never says who. On the Echoes screen itself the post already shows it.
+  // The Echo Notifications list (replies and milestones); its unread count is the Echoes tab's badge.
+  const echoNotifs = useEchoNotifications(isFirebaseConfigured && !ageGateOpen && !ageRestricted);
+  const echoNotices = useEchoReplyNotices(isFirebaseConfigured && !ageGateOpen && !ageRestricted, (notice) => {
+    if (notice.kind === 'new' && currentViewRef.current === 'unsaid') return;
+    if (!echoNotifs.prefs.replies) return;
+    showToast(
+      notice.kind === 'summary'
+        ? `You have ${notice.count} new ${notice.count === 1 ? 'reply' : 'replies'} on your echoes.`
+        : 'Someone replied to your echo.'
+    );
+  });
+
+  // Live count of unread team replies on this member's own support thread, the same on every device they use.
+  useEffect(() => {
+    if (!isFirebaseConfigured) return;
+    return subscribeToUnreadSupportReplies((count) => {
+      const before = supportUnreadRef.current;
+      supportUnreadRef.current = count;
+      setSupportUnread(count);
+      if (count > before && !supportOpenRef.current) {
+        showToast('The QUEERSPACE Team replied. Open "Chat with us" in the menu or footer.');
+      }
+    });
+  }, []);
+
   const openSupport = () => {
     setActiveInfoModal(null);
-    setHasSupportReply(false);
+    supportOpenRef.current = true;
     setSupportOpen(true);
   };
 
@@ -329,6 +411,8 @@ export default function App() {
     const withBirthDate = Boolean(options.withBirthDate || (!cloudHasBirthDateRef.current && isAdultBirthDate(toSave.birthDate)));
     const cloudChanged = withBirthDate || signature !== cloudSignatureRef.current;
     const feedback = await saveAnonymousProfile(toSave, blocked, cloudChanged && !nameProblem, { withBirthDate });
+    // The birthday does not wait for the rest: a refused name or a failed profile write must not leave the server without it.
+    if (withBirthDate && !feedback.savedToCloud && await saveBirthDateOnly(toSave.birthDate)) cloudHasBirthDateRef.current = true;
     if (nameProblem && cloudChanged) {
       return { feedback: { ...feedback, savedToCloud: false, userMessage: nameProblem }, cloudChanged };
     }
@@ -353,9 +437,86 @@ export default function App() {
     const next = { ...applyProfile(userPrefs, profile), profileComplete: true };
     setUserPrefs(next);
     setProfileEditOpen(false);
-    setProfileOpen(true);
+    const ownId = auth?.currentUser?.uid;
+    if (ownId) openProfile(ownId);
     const { feedback, cloudChanged } = await persistPrefs(next);
+    // The profile page asks the server again (a changed background must show now), and uploaded pictures that are no longer used are deleted.
+    clearProfileCache();
+    clearBackgroundImageCache();
+    if (feedback.savedToCloud) void pruneBackgroundImages();
     showToast(feedback.savedToCloud || !cloudChanged ? 'Profile updated.' : feedback.userMessage);
+  };
+
+  /**
+   * The required first profile. Unlike a normal edit it does not count as saved until the cloud has it (when there is a cloud to
+   * save to): a failure leaves the member on the setup screen with a message, and a name the server has not confirmed is never used.
+   * Returns a message on failure, nothing on success.
+   */
+  const handleSetupProfile = async (profile: ProfileFields): Promise<string | void> => {
+    if (isFirebaseConfigured) {
+      const untouchedSuggestion = profile.displayName === userPrefs.displayName;
+      const check = await nameGate.ensure(profile.displayName, untouchedSuggestion);
+      if (!check.ok) return check.message;
+      if (check.replaced) showToast(`${profile.displayName} was taken, so you're ${check.name}.`);
+      profile = { ...profile, displayName: check.name };
+    }
+    const next = { ...applyProfile(userPrefs, profile), profileComplete: true };
+    const { feedback, cloudChanged } = await persistPrefs(next);
+    if (isFirebaseConfigured && auth?.currentUser && cloudChanged && !feedback.savedToCloud) {
+      // Saved nowhere that counts: undo the device copy too, so a refresh lands back here instead of in the app.
+      const undone = { ...next, profileComplete: false };
+      setStorageItem(STORAGE_KEYS.USER_PREFS.current, JSON.stringify(undone));
+      setUserPrefs(undone);
+      return feedback.userMessage || 'We couldn’t save your profile. Check your connection and try again.';
+    }
+    setUserPrefs(next);
+    clearProfileCache();
+    setCurrentView('home');
+    window.scrollTo({ top: 0 });
+    showToast('Welcome to QUEERSPACE 💜');
+  };
+
+  /** Saves only the profile background (from Profile settings, Appearance), through the same profile save as everything else. */
+  const handleSaveBackground = async (background: ProfileBackground | null) => {
+    const next = { ...userPrefs, background };
+    setUserPrefs(next);
+    const { feedback, cloudChanged } = await persistPrefs(next);
+    clearProfileCache();
+    clearBackgroundImageCache();
+    if (feedback.savedToCloud) void pruneBackgroundImages();
+    showToast(feedback.savedToCloud || !cloudChanged ? 'Background saved.' : feedback.userMessage);
+  };
+
+  /**
+   * The profile button (header and menu) goes straight to the member's own full profile page, the same page other members see, with
+   * Edit profile and the settings gear in its header. A profile that has not been saved yet has nothing to show, so that case
+   * starts in the editor.
+   */
+  const openOwnProfile = () => {
+    const ownId = auth?.currentUser?.uid;
+    if (!ownId) { showToast('Your profile isn’t ready yet. Please try again in a moment.'); return; }
+    if (userPrefs.profileComplete !== true) { setProfileEditOpen(true); showToast('Save your anonymous profile to see it here.'); return; }
+    openProfile(ownId);
+  };
+
+  /** Profile settings get their own history entry, so Back closes them and returns to the profile (not out of the app). */
+  const openProfileSettings = () => {
+    if (profileMemberId) {
+      // A profile opened from a shared link has no history entry of its own yet; give it one so Back from settings lands on it.
+      if (!window.history.state?.qsProfile) window.history.replaceState({ qsProfile: profileMemberId }, '');
+      window.history.pushState({ qsProfile: profileMemberId, qsSettings: true }, '');
+    }
+    setProfileSettingsOpen(true);
+  };
+  const closeProfileSettings = () => {
+    if (window.history.state?.qsSettings) window.history.back();
+    else setProfileSettingsOpen(false);
+  };
+  /** Leaves both settings and the profile page (to open an editor), undoing both history entries. */
+  const leaveProfileFromSettings = () => {
+    setProfileSettingsOpen(false);
+    if (window.history.state?.qsSettings) window.history.go(-2);
+    else closeProfile();
   };
 
   const handleOpenSetup = (mode: 'quick' | 'custom' = 'quick') => {
@@ -386,6 +547,26 @@ export default function App() {
     if (view === 'signals') { setSignalAlert(false); setAcceptedAlert(null); setRequestAlert(false); }
     if (view === 'setup') handleOpenSetup('quick');
     else setCurrentView(view);
+    window.scrollTo({ top: 0 });
+  };
+
+  const openAtlas = () => {
+    setCurrentView('atlas');
+    window.scrollTo({ top: 0 });
+  };
+
+  /** Our Story lives at /about with its own history entry, so the phone's back gesture returns to the app. */
+  const openAbout = () => {
+    if (currentView === 'about') return;
+    aboutReturnRef.current = currentView === 'searching' || currentView === 'chat' ? 'home' : currentView;
+    window.history.pushState({ qsAbout: true }, '', '/about');
+    setCurrentView('about');
+    window.scrollTo({ top: 0 });
+  };
+  // Not history.back(): once the Buy Me a Coffee panel has been opened, its frame adds history entries of its own, and
+  // going back would step through those instead of leaving the page. The address bar is put right by the effect above.
+  const closeAbout = () => {
+    setCurrentView(aboutReturnRef.current);
     window.scrollTo({ top: 0 });
   };
 
@@ -480,23 +661,52 @@ export default function App() {
     setCurrentView('home');
   };
 
+  // Every eligible member must have a saved profile before anything else is shown. The app is not rendered behind this: it is
+  // a guard on the whole tree, so a direct link (/signals, /atlas), a refresh or a stored view cannot get around it.
+  const profileSetupRequired = !ageGateOpen && !ageRestricted && userPrefs.profileComplete !== true;
+
   const showChrome = currentView !== 'chat';
+  // The Signals tab count: waiting invitations, accepted notes and connection requests (as before), plus unread incoming messages.
+  // The conversation that is open on screen is left out, so it never flashes a count while it is being read.
+  const openSignalsPair = currentView === 'signals' && signalsChatVisible ? signalsResumePairId : null;
+  const signalsBadge = signalsInbox.pendingIds.length + signalsInbox.acceptedUnread.length + signalsInbox.requestIds.length + totalUnread(signalsInbox.unread, openSignalsPair);
+
+  if (profileSetupRequired) {
+    return (
+      <div className="min-h-[100dvh] bg-ink text-fg relative">
+        <FloatingCatsBackground />
+        {toastMessage && (
+          <div role="status" aria-live="polite" className="fixed z-[70] left-1/2 -translate-x-1/2 top-[calc(env(safe-area-inset-top)+0.75rem)] w-[calc(100%-2rem)] max-w-sm flex items-start gap-2.5 bg-raised/95 backdrop-blur-xl text-fg px-4 py-3 rounded-2xl shadow-2xl shadow-black/50 border border-line text-sm anim-pop">
+            <CheckCircle2 className="w-[18px] h-[18px] text-berry shrink-0 mt-px" />
+            <span>{toastMessage}</span>
+          </div>
+        )}
+        <ProfileSetupGate prefs={userPrefs} load={profileLoad} onSave={handleSetupProfile} />
+      </div>
+    );
+  }
 
   return (
     <ProfileNavProvider value={profileNav}>
     <div
+      // In a Signals conversation on a phone the app header is hidden (index.css reads this); the conversation has its own.
+      data-signals-chat={currentView === 'signals' && signalsChatVisible ? 'open' : undefined}
       className={`min-h-[100dvh] flex flex-col bg-ink text-fg relative ${
         showChrome && currentView !== 'public' ? 'pb-[var(--tabbar-h)]' : ''
       }`}
     >
       <FloatingCatsBackground />
 
-      {(ageGateOpen || (ageRestricted && !supportOpen)) && (
+      {/* Our Story has nothing age-limited on it, so a first-time visitor can read it before the birthday step.
+          A device already marked under 18 stays behind the gate everywhere. */}
+      {((ageGateOpen && currentView !== 'about') || (ageRestricted && !supportOpen)) && (
         <AgeEligibilityGate initialBirthDate={userPrefs.birthDate} restricted={ageRestricted} reviewSubmitted={ageReviewSubmitted}
           onSubmit={async (birthDate) => {
             const age = calculateAge(birthDate);
             if (age === null || age < 18) {
               const submitted = await submitAgeEligibilityReview();
+              // The date goes to a server-only record for the admin to review; it is never saved as the member's birthday.
+              if (age !== null) void submitUnderageAttempt(birthDate);
               setAgeReviewSubmitted(submitted || ageReviewSubmitted);
               if (submitted) setStorageItem('queerspace_age_review_requested', 'true');
               setAgeRestricted(true); setAgeGateOpen(true); setStorageItem('queerspace_age_restricted', 'true'); return;
@@ -569,16 +779,17 @@ export default function App() {
           currentView={currentView}
           isSoundMuted={isSoundMuted}
           onToggleSound={handleToggleSound}
-          onOpenSafetyModal={() => setActiveInfoModal('guidelines')}
-          onOpenProfile={() => setProfileOpen(true)}
+          onOpenProfile={openOwnProfile}
           onOpenSettings={() => setSettingsOpen(true)}
           onOpenWhatsNew={() => setWhatsNewOpen(true)}
           onOpenInfo={(modal) => setActiveInfoModal(modal)}
           onOpenSupport={openSupport}
-          hasSupportReply={hasSupportReply}
+          onOpenAbout={openAbout}
+          hasSupportReply={supportUnread > 0}
+          supportUnreadCount={supportUnread}
           hasUnreadUpdates={hasUnreadUpdates}
           profile={userPrefs}
-          badges={{ signals: signalsInbox.pendingIds.length + signalsInbox.acceptedUnread.length + signalsInbox.requestIds.length }}
+          badges={{ signals: signalsBadge, unsaid: echoNotifs.unread }}
         />
       )}
 
@@ -592,6 +803,7 @@ export default function App() {
               onOpenPublicRoom={() => handleNavigate('public')}
               onOpenCommunity={() => handleNavigate('community')}
               onOpenUnsaid={() => handleNavigate('unsaid')}
+              onOpenAtlas={openAtlas}
             />
             <SafetySection onOpenGuidelinesModal={() => setActiveInfoModal('guidelines')} />
             <InstallPrompt />
@@ -635,25 +847,35 @@ export default function App() {
           />
         )}
 
-        {currentView === 'unsaid' && <UnsaidView />}
+        {currentView === 'unsaid' && <UnsaidView replyNotices={echoNotices} notifications={echoNotifs} />}
 
         {currentView === 'community' && <CommunityFeedView userPrefs={userPrefs} blockedPartnerIds={blockedPartnerIds} nsfwPreference={nsfwPreference} onOpenSettings={() => setSettingsOpen(true)} onBlockMember={handleBlockMember} onViewRequests={() => { setSignalsStartSection('requests'); handleNavigate('signals'); }} focusPostId={focusPostId} onCloseFocus={closePost} />}
 
-        {currentView === 'signals' && <SignalsView inbox={signalsInbox} isSoundMuted={isSoundMuted} requestedPairId={signalsOpenPairId} onRequestedPairHandled={() => setSignalsOpenPairId(null)} initialSection={signalsStartSection} onInitialSectionHandled={() => setSignalsStartSection('inbox')} onBlockMember={handleBlockMember} />}
+        {currentView === 'signals' && <SignalsView inbox={signalsInbox} isSoundMuted={isSoundMuted} initialPairId={signalsResumePairId} onConversationState={({ openPairId, visible }) => { setSignalsResumePairId(openPairId); setSignalsChatVisible(visible); }} requestedPairId={signalsOpenPairId} onRequestedPairHandled={() => setSignalsOpenPairId(null)} initialSection={signalsStartSection} onInitialSectionHandled={() => setSignalsStartSection('inbox')} onBlockMember={handleBlockMember} nsfwPreference={nsfwPreference} onOpenSettings={() => setSettingsOpen(true)} />}
+
+        {currentView === 'about' && <AboutDeveloperPage onBack={closeAbout} />}
+
+        {currentView === 'atlas' && (
+          <Suspense fallback={<div role="status" className="flex flex-1 items-center justify-center text-sm text-muted">Opening ATLAS…</div>}>
+            <AtlasPage memberName={userPrefs.displayName} />
+          </Suspense>
+        )}
       </main>
 
       {showChrome && currentView !== 'public' && (
         <Footer
           onOpenModal={(modal) => setActiveInfoModal(modal)}
           onOpenSupport={openSupport}
+          onOpenAbout={openAbout}
           onOpenWhatsNew={() => setWhatsNewOpen(true)}
           hasUnreadUpdates={hasUnreadUpdates}
-          hasSupportReply={hasSupportReply}
+          hasSupportReply={supportUnread > 0}
+          supportUnreadCount={supportUnread}
           className="hidden desk:block"
         />
       )}
 
-      {showChrome && <BottomNavigation currentView={currentView} onNavigate={handleNavigate} badges={{ signals: signalsInbox.pendingIds.length + signalsInbox.acceptedUnread.length + signalsInbox.requestIds.length }} />}
+      {showChrome && <BottomNavigation currentView={currentView} onNavigate={handleNavigate} badges={{ signals: signalsBadge, unsaid: echoNotifs.unread }} />}
 
       {setupModalOpen && (
         <MatchSetupModal
@@ -666,12 +888,6 @@ export default function App() {
             setProfileEditOpen(true);
           }}
         />
-      )}
-
-      {profileOpen && !ageGateOpen && !ageRestricted && (
-        <ProfilePageSheet currentPrefs={userPrefs} onClose={() => setProfileOpen(false)}
-          onEditProfile={() => { setProfileOpen(false); setProfileEditOpen(true); }}
-          onEditPreferences={() => { setProfileOpen(false); setSetupInitialMode('custom'); setSetupModalOpen(true); }} />
       )}
 
       {profileEditOpen && !ageGateOpen && !ageRestricted && (
@@ -701,8 +917,9 @@ export default function App() {
       {supportOpen && (
         <SupportChat
           userPrefs={userPrefs}
-          onClose={() => setSupportOpen(false)}
+          onClose={() => { supportOpenRef.current = false; setSupportOpen(false); }}
           onOpenSuggestions={() => {
+            supportOpenRef.current = false;
             setSupportOpen(false);
             setActiveInfoModal('contact');
           }}
@@ -720,8 +937,21 @@ export default function App() {
           onOpenConversation={(conversationId) => { closeProfile(); setSignalsOpenPairId(conversationId); handleNavigate('signals'); }}
           onOpenRequests={() => { closeProfile(); setSignalsStartSection('requests'); handleNavigate('signals'); }}
           onEditProfile={() => { closeProfile(); setProfileEditOpen(true); }}
+          onOpenProfileSettings={openProfileSettings}
           onBlockMember={handleBlockMember}
           onOpenSettings={() => setSettingsOpen(true)}
+        />
+      )}
+
+      {profileSettingsOpen && profileMemberId && !ageGateOpen && !ageRestricted && (
+        <ProfileSettingsPage
+          userPrefs={userPrefs}
+          onClose={closeProfileSettings}
+          onEditProfile={() => { leaveProfileFromSettings(); setProfileEditOpen(true); }}
+          onEditPreferences={() => { leaveProfileFromSettings(); setSetupInitialMode('custom'); setSetupModalOpen(true); }}
+          onSaveBackground={handleSaveBackground}
+          onOpenAppAppearance={() => setSettingsOpen(true)}
+          onOpenSupport={openSupport}
         />
       )}
     </div>

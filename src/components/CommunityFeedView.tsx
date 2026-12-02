@@ -1,7 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { ArrowLeft, ArrowUp, Info, CheckCircle2, MessageCircle, Plus, SatelliteDish, Trash2, X } from 'lucide-react';
+import { MemberAvatar, MemberName } from './ProfileNav.tsx';
+import { StardustButton } from './StardustButton.tsx';
+import { useStardust } from '../hooks/useStardust.ts';
 import { RESTRICTED_MESSAGE } from '../services/suspensionService.ts';
-import { ArrowLeft, ArrowUp, Info, Check, CheckCircle2, Heart, MessageCircle, Plus, Share, Trash2, X } from 'lucide-react';
-import { MemberAvatar } from './ProfileNav.tsx';
 import { ConfirmDialog, Sheet } from './Sheet.tsx';
 import { FloatingAddButton } from './FloatingAddButton.tsx';
 import { CommunityPost, CommunityReply, UserPreferences } from '../types.ts';
@@ -15,18 +17,22 @@ import {
   fetchIsCommunityAdmin,
   isCommunityAvailable,
   replyToCommunityPost,
-  setCommunityLike,
   subscribeToCommunity,
   subscribeToCommunityPost,
   subscribeToReplies,
 } from '../services/communityService.ts';
 import { whileActive } from '../utils/whileActive.ts';
 import { LookingForView } from './LookingForView.tsx';
+import { ConnectionRequestSheet } from './ConnectionRequestSheet.tsx';
+import { setCommunityRequestsPaused } from '../services/connectionRequestsService.ts';
+import { communitySubject, type RequestSubject } from '../utils/connectionRequests.ts';
 import { ExpandableText } from './ExpandableText.tsx';
-import { CATEGORIES, CATEGORY_EMOJI, CATEGORY_LABELS, FILTER_CATEGORIES } from '../utils/communityCategories.ts';
+import { PostTypeChooser } from './PostTypeChooser.tsx';
+import { communityToLookingFor, LOOKING_FOR_SUGGESTION, suggestsLookingFor } from '../utils/postIntent.ts';
+import { COMPOSER_CATEGORIES, CATEGORY_EMOJI, CATEGORY_LABELS, FILTER_CATEGORIES, matchesCategory } from '../utils/communityCategories.ts';
 import { ChipScroller } from './ChipScroller.tsx';
 import { CosmosGuidelines } from './CosmosGuidelines.tsx';
-import { postLink, postVisibleTo, type PostLoad } from '../utils/communityPostLink.ts';
+import { postVisibleTo, type PostLoad } from '../utils/communityPostLink.ts';
 import { formatRelativeTime } from '../utils/relativeTime.ts';
 import type { NsfwPreference } from '../utils/nsfwPreference.ts';
 
@@ -45,25 +51,6 @@ interface CommunityFeedViewProps {
   /** Show this one post (opened from a member's profile or a link) instead of the feed. */
   focusPostId?: string | null;
   onCloseFocus?: () => void;
-}
-
-// Which posts this device has liked, so the heart shows filled. The server still allows one like per person.
-const LIKED_KEY = 'qs_community_liked';
-
-function loadLiked(): Record<string, boolean> {
-  try {
-    return JSON.parse(localStorage.getItem(LIKED_KEY) || '{}');
-  } catch {
-    return {};
-  }
-}
-
-function saveLiked(map: Record<string, boolean>) {
-  try {
-    localStorage.setItem(LIKED_KEY, JSON.stringify(map));
-  } catch {
-    // Per-device convenience only.
-  }
 }
 
 /** Live replies for one expanded post, plus the reply box. */
@@ -109,7 +96,7 @@ const Replies: React.FC<{
             <MemberAvatar memberId={reply.authorId} avatar={reply.authorAvatar} seed={reply.authorId || reply.author} name={reply.author} className="w-7 h-7 mt-0.5" />
             <div className="min-w-0 flex-1">
               <p className="text-[length:calc(12px_*_var(--fs,1))] text-subtle">
-                <span className="font-semibold text-fg">{reply.author}</span> {reply.authorPronouns} ·{' '}
+                <MemberName memberId={reply.authorId} name={reply.author} className="font-semibold text-fg" /> {reply.authorPronouns} ·{' '}
                 {formatChatTime(reply.timestamp)}
               </p>
               <p className="text-muted leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] mt-0.5">{reply.content}</p>
@@ -171,29 +158,46 @@ export const CommunityFeedView: React.FC<CommunityFeedViewProps> = ({
   focusPostId = null,
   onCloseFocus,
 }) => {
-  const [section, setSection] = useState<'community' | 'lookingFor'>('community');
+  const [section, setSection] = useState<'community' | 'lookingFor'>('lookingFor');
   const [showGuidelines, setShowGuidelines] = useState(false);
   const [posts, setPosts] = useState<CommunityPost[]>([]);
   const [loading, setLoading] = useState(true);
   const [feedError, setFeedError] = useState(false);
   const [uid, setUid] = useState<string | null>(null);
-  const [liked, setLiked] = useState<Record<string, boolean>>(loadLiked);
 
   const [activeCategory, setActiveCategory] = useState<string>('all');
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [newContent, setNewContent] = useState('');
-  const [newCategory, setNewCategory] = useState<CommunityPost['category']>('general');
+  const [newCategory, setNewCategory] = useState<CommunityPost['category']>('talk');
   const [newTag, setNewTag] = useState('');
   const [tagsList, setTagsList] = useState<string[]>(['Sapphic']);
   const [posting, setPosting] = useState(false);
   const [postError, setPostError] = useState<string | null>(null);
+  // Words carried over when a member switches from this composer to Looking For, and a dismissed suggestion.
+  // The header's New post button opens whichever composer belongs to the tab you are on; Looking For owns its own composer.
+  const [lookingForCompose, setLookingForCompose] = useState(0);
+  const [lookingForStart, setLookingForStart] = useState<{ title: string; intro: string } | null>(null);
+  const [hintDismissed, setHintDismissed] = useState(false);
   const [expandedReplies, setExpandedReplies] = useState<Record<string, boolean>>({});
-  const [copiedPostId, setCopiedPostId] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
   const [toast, setToast] = useState<{ text: string; ok: boolean } | null>(null);
+  // Connection requests about a regular post, the same flow as on the Looking For board: who is being asked, and which
+  // of the member's own posts is having its requests paused or resumed right now.
+  const [requestSubject, setRequestSubject] = useState<RequestSubject | null>(null);
+  const [pausingId, setPausingId] = useState<string | null>(null);
+  const toggleRequestsPaused = async (post: CommunityPost) => {
+    if (pausingId) return;
+    setPausingId(post.id);
+    const result = await setCommunityRequestsPaused(post.id, !post.requestsPaused);
+    setPausingId(null);
+    // The post itself updates through its live listener; this only says what happened.
+    setToast(result.ok
+      ? { text: result.paused ? 'Requests paused on this post. Ones already sent can still be answered.' : 'This post is taking requests again.', ok: true }
+      : { text: result.message, ok: false });
+  };
 
   const available = isCommunityAvailable();
 
@@ -260,23 +264,18 @@ export const CommunityFeedView: React.FC<CommunityFeedViewProps> = ({
     setPendingDelete(null);
   };
 
-  const updateLiked = (postId: string, value: boolean) => {
-    setLiked((prev) => {
-      const next = { ...prev };
-      if (value) next[postId] = true;
-      else delete next[postId];
-      saveLiked(next);
-      return next;
-    });
+  const stardust = useStardust('community', useMemo(() => posts.map((p) => p.id), [posts]));
+
+  const handleStardust = async (post: CommunityPost) => {
+    await stardust.toggle(post.id, post.stardustCount);
   };
 
-  const handleLikePost = async (postId: string) => {
-    const wasLiked = Boolean(liked[postId]);
-    updateLiked(postId, !wasLiked);
-    const ok = await setCommunityLike(postId, !wasLiked);
-    // A refused like means this account already liked it on another visit; a refused unlike just reverts.
-    if (!ok) updateLiked(postId, true);
-  };
+  useEffect(() => {
+    if (!stardust.error) return;
+    setToast({ text: stardust.error, ok: false });
+    stardust.clearError();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stardust.error]);
 
   const handleAddTag = (e: React.SyntheticEvent) => {
     e.preventDefault();
@@ -326,28 +325,18 @@ export const CommunityFeedView: React.FC<CommunityFeedViewProps> = ({
     setShowCreateModal(false);
   };
 
-  const handleShare = async (post: CommunityPost) => {
-    const text = `${post.title}\n\n${post.content}`;
-    const url = postLink(window.location.origin, post.id);
-    try {
-      if (navigator.share) {
-        await navigator.share({ title: post.title, text, url });
-        return;
-      }
-      await navigator.clipboard.writeText(`${text}\n\n${url}`);
-      setCopiedPostId(post.id);
-      setTimeout(() => setCopiedPostId(null), 2000);
-    } catch {
-      // Share sheet dismissed or clipboard unavailable: nothing to do.
-    }
-  };
-
   const filteredPosts =
     activeCategory === 'all'
       ? posts
-      : posts.filter((p) => p.category === activeCategory);
+      : posts.filter((p) => matchesCategory(p.category, activeCategory));
 
-  const openComposer = () => setShowCreateModal(true);
+  const openComposer = () => { setHintDismissed(false); setShowCreateModal(true); };
+  const switchToLookingFor = () => {
+    setLookingForStart(communityToLookingFor(newTitle, newContent));
+    setShowCreateModal(false);
+    setSection('lookingFor');
+  };
+  const showLookingForHint = !hintDismissed && suggestsLookingFor(newTitle, newContent);
 
   const isLoading = focusMode ? focus === null && available : loading;
   const hasError = focusMode ? focus?.status === 'failed' : feedError;
@@ -369,12 +358,13 @@ export const CommunityFeedView: React.FC<CommunityFeedViewProps> = ({
           </button>
           <h1 className="text-[length:calc(23px_*_var(--fs,1))] sm:text-[length:calc(28px_*_var(--fs,1))] leading-tight font-semibold tracking-tight text-fg">COSMOS</h1>
         </div>
-        {section === 'community' && (
-          <button onClick={openComposer} className="btn btn-primary btn-sm hidden sm:inline-flex">
-            <Plus className="w-4 h-4" />
-            New post
-          </button>
-        )}
+        <button
+          onClick={section === 'lookingFor' ? () => setLookingForCompose((n) => n + 1) : openComposer}
+          className="btn btn-primary btn-sm hidden sm:inline-flex"
+        >
+          <Plus className="w-4 h-4" />
+          New post
+        </button>
       </div>
 
       {focusMode && onCloseFocus && (
@@ -384,7 +374,7 @@ export const CommunityFeedView: React.FC<CommunityFeedViewProps> = ({
       )}
 
       {!focusMode && <div role="tablist" aria-label="Cosmos sections" className="grid grid-cols-2 gap-1 rounded-full border border-line bg-surface p-0.5 mb-3">
-        {([['community', 'Community'], ['lookingFor', 'Looking For']] as const).map(([id, label]) => (
+        {([['lookingFor', 'Looking For'], ['community', 'Community']] as const).map(([id, label]) => (
           <button
             key={id}
             role="tab"
@@ -396,9 +386,16 @@ export const CommunityFeedView: React.FC<CommunityFeedViewProps> = ({
           </button>
         ))}
       </div>}
+      {!focusMode && (
+        <p className="-mt-1.5 mb-3 px-1 text-center text-[length:calc(12px_*_var(--fs,1))] leading-snug text-subtle">
+          {section === 'lookingFor'
+            ? 'Find friends, dates, activity partners, or someone to connect with.'
+            : 'Share, discuss, recommend, and tell the community about events.'}
+        </p>
+      )}
 
       {section === 'lookingFor' && !focusMode ? (
-        <LookingForView userPrefs={userPrefs} blockedPartnerIds={blockedPartnerIds} nsfwPreference={nsfwPreference} onOpenSettings={onOpenSettings} onBlockMember={onBlockMember} onViewRequests={onViewRequests} />
+        <LookingForView composeRequest={lookingForCompose} startDraft={lookingForStart} onStartDraftUsed={() => setLookingForStart(null)} onSwitchToCommunity={(d) => { setNewTitle(d.title); setNewContent(d.content); setHintDismissed(true); setSection('community'); setShowCreateModal(true); }} userPrefs={userPrefs} blockedPartnerIds={blockedPartnerIds} nsfwPreference={nsfwPreference} onOpenSettings={onOpenSettings} onBlockMember={onBlockMember} onViewRequests={onViewRequests} />
       ) : (
       <>
       {!focusMode && <ChipScroller items={FILTER_CATEGORIES} active={activeCategory} onSelect={setActiveCategory} label="Categories" bleed className="mb-3" />}
@@ -431,15 +428,16 @@ export const CommunityFeedView: React.FC<CommunityFeedViewProps> = ({
         <div className="space-y-3">
           {listed.map((post) => {
             const isRepliesExpanded = expandedReplies[post.id] ?? focusMode;
-            const userLiked = Boolean(liked[post.id]);
             const replyCount = post.replyCount ?? 0;
+            const mine = Boolean(uid) && post.authorId === uid;
+            const subject = mine ? null : communitySubject(post);
             return (
               <article key={post.id} className="scroll-mt-[calc(var(--header-h)+0.5rem)] rounded-3xl border border-line bg-gradient-to-b from-raised/60 to-surface p-4 sm:p-5">
                 <header className="flex items-center gap-2.5 mb-3">
                   <MemberAvatar memberId={post.authorId} avatar={post.authorAvatar} seed={post.authorId || post.author} name={post.author} className="w-9 h-9" />
                   <div className="min-w-0 flex-1">
                     <p className="text-[length:calc(13px_*_var(--fs,1))] font-semibold text-fg truncate">
-                      {post.author} <span className="font-normal text-subtle">{post.authorPronouns}</span>
+                      <MemberName memberId={post.authorId} name={post.author} className="inline-block max-w-[75%] truncate align-bottom" /> <span className="font-normal text-subtle">{post.authorPronouns}</span>
                     </p>
                     <p className="mt-0.5 flex items-center gap-1.5 text-[length:calc(12px_*_var(--fs,1))] text-subtle">
                       <span className="inline-flex items-center h-5 px-2 rounded-full bg-plum/30 text-lavender text-[length:calc(11px_*_var(--fs,1))] font-semibold">
@@ -477,18 +475,15 @@ export const CommunityFeedView: React.FC<CommunityFeedViewProps> = ({
                   </div>
                 )}
 
-                <div className="flex items-center gap-1 mt-3 -ml-2 text-[length:calc(13px_*_var(--fs,1))] text-muted">
-                  <button
-                    onClick={() => handleLikePost(post.id)}
-                    aria-pressed={!!userLiked}
-                    aria-label={userLiked ? 'Unlike' : 'Like'}
-                    className={`inline-flex items-center gap-1.5 h-9 px-2.5 rounded-full hover:bg-raised transition-colors cursor-pointer ${
-                      userLiked ? 'text-berry' : 'hover:text-fg'
-                    }`}
-                  >
-                    <Heart className={`w-[18px] h-[18px] ${userLiked ? 'fill-berry' : ''}`} />
-                    {post.likes}
-                  </button>
+                <div className="flex flex-wrap items-center gap-1 mt-3 -ml-2 text-[length:calc(13px_*_var(--fs,1))] text-muted">
+                  <StardustButton
+                    variant="compact"
+                    count={stardust.countFor(post.id, post.stardustCount)}
+                    given={Boolean(stardust.given[post.id])}
+                    pending={Boolean(stardust.pending[post.id])}
+                    own={Boolean(uid) && post.authorId === uid}
+                    onToggle={() => void handleStardust(post)}
+                  />
                   <button
                     onClick={() => setExpandedReplies({ ...expandedReplies, [post.id]: !isRepliesExpanded })}
                     aria-expanded={!!isRepliesExpanded}
@@ -500,20 +495,30 @@ export const CommunityFeedView: React.FC<CommunityFeedViewProps> = ({
                     <MessageCircle className="w-[18px] h-[18px]" />
                     {replyCount}
                   </button>
-                  <button
-                    onClick={() => handleShare(post)}
-                    className="ml-auto inline-flex items-center gap-1.5 h-9 px-2.5 rounded-full hover:bg-raised hover:text-fg transition-colors cursor-pointer"
-                    aria-label="Share post"
-                  >
-                    {copiedPostId === post.id ? (
-                      <>
-                        <Check className="w-[18px] h-[18px] text-emerald-400" />
-                        <span className="text-emerald-400">Copied</span>
-                      </>
-                    ) : (
-                      <Share className="w-[18px] h-[18px]" />
-                    )}
-                  </button>
+                  {/* Connection requests, as on the Looking For board: the author pauses or resumes them, everyone else can ask. */}
+                  <span className="ml-auto inline-flex items-center">
+                  {mine ? (
+                    <button
+                      type="button"
+                      onClick={() => void toggleRequestsPaused(post)}
+                      disabled={pausingId === post.id}
+                      aria-pressed={post.requestsPaused === true}
+                      title={post.requestsPaused ? 'Let members send you connection signals from this post again' : 'Stop new connection signals from this post'}
+                      className="inline-flex items-center gap-1.5 h-9 px-2.5 rounded-full hover:bg-raised hover:text-fg transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <SatelliteDish className="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
+                      {post.requestsPaused ? 'Resume requests' : 'Pause requests'}
+                    </button>
+                  ) : subject && (post.requestsPaused
+                    ? <button type="button" disabled className="btn btn-secondary btn-sm" title="This member is not taking new requests right now">Requests paused</button>
+                    : (
+                      <button type="button" onClick={() => setRequestSubject(subject)} aria-label="Send connection signal" title="Send a connection signal to this member" className="btn btn-primary btn-sm !gap-1.5 !px-3">
+                        <SatelliteDish className="w-4 h-4 shrink-0" aria-hidden="true" />
+                        <span className="sm:hidden" aria-hidden="true">Signal</span>
+                        <span className="hidden sm:inline" aria-hidden="true">Send Signal</span>
+                      </button>
+                    ))}
+                  </span>
                 </div>
 
                 {isRepliesExpanded && (
@@ -553,8 +558,9 @@ export const CommunityFeedView: React.FC<CommunityFeedViewProps> = ({
           }
         >
           <form id="qs-new-post" onSubmit={handleCreatePost} className="space-y-5 text-fg">
+            <PostTypeChooser value="community" onChange={switchToLookingFor} />
             <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="Category">
-              {CATEGORIES.filter((c) => c.id !== 'all').map((cat) => (
+              {COMPOSER_CATEGORIES.map((cat) => (
                 <button
                   key={cat.id}
                   type="button"
@@ -569,6 +575,15 @@ export const CommunityFeedView: React.FC<CommunityFeedViewProps> = ({
               ))}
             </div>
 
+            {showLookingForHint && (
+              <div role="status" className="rounded-2xl border border-lavender/30 bg-plum/20 p-3 text-[length:calc(13px_*_var(--fs,1))] text-fg">
+                <p>{LOOKING_FOR_SUGGESTION}</p>
+                <div className="mt-2 flex gap-2">
+                  <button type="button" onClick={switchToLookingFor} className="btn btn-secondary btn-sm">Switch to Looking For</button>
+                  <button type="button" onClick={() => setHintDismissed(true)} className="btn btn-sm text-muted">Keep it in Community</button>
+                </div>
+              </div>
+            )}
             <input
               type="text"
               required
@@ -632,6 +647,8 @@ export const CommunityFeedView: React.FC<CommunityFeedViewProps> = ({
           </form>
         </Sheet>
       )}
+
+      {requestSubject && <ConnectionRequestSheet subject={requestSubject} onClose={() => setRequestSubject(null)} onViewRequests={onViewRequests} />}
 
       {pendingDelete && (
         <ConfirmDialog

@@ -247,6 +247,47 @@ test('T-17: Replies quote a short snippet; padded or oversized quotes are reject
   await assertFails(alice.doc('conversations/conv_reply/messages/r4').set(reply('m1')));
 });
 
+test('CC-01: Seek chat CAN carry a Comfort Card only with a listed id and exactly its approved question; nothing else can claim to be one', async () => {
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    await context.firestore().doc('conversations/conv_cards').set({ participants: ['alice', 'bob'], createdAt: new Date(), updatedAt: new Date(), status: 'active' });
+  });
+  const { cardById } = await import('../src/utils/comfortCards.ts');
+  const card = cardById('love-02')!;
+  const alice = testEnv.authenticatedContext('alice').firestore();
+  const bob = testEnv.authenticatedContext('bob').firestore();
+  const msg = (over: Record<string, unknown> = {}) => ({ senderId: 'alice', text: card.question, timestamp: new Date(), kind: 'card', cardId: card.id, ...over });
+  const at = (id: string) => `conversations/conv_cards/messages/${id}`;
+  // The genuine card, with and without a reply quote, from either person.
+  await assertSucceeds(alice.doc(at('c1')).set(msg()));
+  await assertSucceeds(alice.doc(at('c2')).set(msg({ replyTo: { id: 'c1', text: card.question, senderId: 'alice' } })));
+  await assertSucceeds(bob.doc(at('c3')).set(msg({ senderId: 'bob' })));
+  // Words of one's own, another card's words, an unknown or missing id, a wrong kind, extra fields.
+  await assertFails(alice.doc(at('x1')).set(msg({ text: 'my own words' })));
+  await assertFails(alice.doc(at('x2')).set(msg({ text: cardById('soft-01')!.question })));
+  await assertFails(alice.doc(at('x3')).set(msg({ cardId: 'not-a-card' })));
+  await assertFails(alice.doc(at('x4')).set({ senderId: 'alice', text: card.question, timestamp: new Date(), kind: 'card' }));
+  await assertFails(alice.doc(at('x5')).set(msg({ kind: 'gif' })));
+  await assertFails(alice.doc(at('x6')).set(msg({ cardId: 7 })));
+  await assertFails(alice.doc(at('x7')).set(msg({ extra: true })));
+  await assertFails(alice.doc(at('x8')).set({ senderId: 'alice', text: card.question, timestamp: new Date(), cardId: card.id })); // a card id without kind
+  // Not as someone else, not by a non-participant, and not into an ended conversation.
+  await assertFails(alice.doc(at('x9')).set(msg({ senderId: 'bob' })));
+  await assertFails(testEnv.authenticatedContext('charlie').firestore().doc(at('x10')).set(msg({ senderId: 'charlie' })));
+  // Ordinary messages are unchanged.
+  await assertSucceeds(alice.doc(at('p1')).set({ senderId: 'alice', text: 'Hello Bob!', timestamp: new Date() }));
+  await assertFails(alice.doc(at('p2')).set({ senderId: 'alice', text: 'Hello Bob!', timestamp: new Date(), kind: 'text' }));
+  // Cards are immutable like any message.
+  await assertFails(alice.doc(at('c1')).update({ text: 'edited' }));
+});
+
+test('CC-02: the rules list the same Comfort Card questions as the app and the server', async () => {
+  const rules = fs.readFileSync('./firestore.rules', 'utf8');
+  const block = rules.match(/function comfortCardQuestions\(\) \{\s*return \{([\s\S]*?)\};\s*\}/)![1];
+  const listed = [...block.matchAll(/"([a-z]+-\d+)":\s*("(?:[^"\\]|\\.)*"),?/g)].map((m) => [m[1], JSON.parse(m[2])]);
+  const { COMFORT_CARDS } = await import('../src/utils/comfortCards.ts');
+  assert.deepEqual(listed, COMFORT_CARDS.map((c) => [c.id, c.question]));
+});
+
 test('T-16: Conversation creation FAILS if caller is not listed in participants', async () => {
   const alice = testEnv.authenticatedContext('alice');
   // Alice tries to create a conversation between Bob and Charlie
@@ -282,9 +323,9 @@ test('T-10: Like document creation fails if extra arbitrary fields are passed', 
   );
 });
 
-test('T-11: User CAN like a post for themselves (marker + counter in one batch)', async () => {
+test('T-11: Likes are retired: a client can no longer like a post (Stardust is given through /api/stardust only)', async () => {
   await seedCommunityPost('post1', 'bob');
-  await assertSucceeds(likeAs('alice', 'post1', 1));
+  await assertFails(likeAs('alice', 'post1', 1));
 });
 
 // ------------------------------------------------------------------
@@ -785,6 +826,36 @@ test('C-01: Posts CAN be shared with everyone, but not spoofed or pre-liked', as
   await assertFails(testEnv.unauthenticatedContext().firestore().collection('community_posts').get());
 });
 
+test('C-01b: new Community posts use the four sharing categories; Friend Finder and Dating cannot be created, but older posts stay readable', async () => {
+  for (const category of ['events', 'media', 'talk', 'experiences']) {
+    await seedStamp('alice', 'communityPost', 60);
+    await assertSucceeds(stampedAdd('alice', 'community_posts', communityPost('alice', { category }), 'communityPost'));
+  }
+  for (const category of ['friends', 'advice', 'general', 'vents', 'dating', 'r4r']) {
+    await seedStamp('alice', 'communityPost', 60);
+    await assertFails(stampedAdd('alice', 'community_posts', communityPost('alice', { category }), 'communityPost'));
+  }
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc('community_posts/old-friend').set(communityPost('alice', { category: 'friends' }));
+    await ctx.firestore().doc('community_posts/old-advice').set(communityPost('alice', { category: 'advice' }));
+  });
+  const read = await assertSucceeds(testEnv.authenticatedContext('bob').firestore().collection('community_posts').get());
+  const categories = read.docs.map((d) => d.data().category);
+  assert.ok(categories.includes('friends') && categories.includes('advice'), 'legacy posts are still readable');
+  assert.equal(read.size, 6, 'the four new posts and the two older ones');
+});
+
+test('LF-08: Activity buddy and Travel buddy are valid intentions with their own post ids; an unknown intention is still refused', async () => {
+  for (const intention of ['activity', 'travel']) {
+    await seedStamp('alice', 'lookingForPost', 60);
+    await assertSucceeds(lfCreate('alice', lfPost('alice', { intention })));
+  }
+  await seedStamp('alice', 'lookingForPost', 60);
+  await assertFails(lfCreate('alice', lfPost('alice', { intention: 'hookup' })));
+  await seedStamp('alice', 'lookingForPost', 60);
+  await assertFails(lfCreate('alice', lfPost('alice', { intention: 'travel' }), lfId('alice', 'activity')));
+});
+
 test('C-02: Posting is limited to one every 30 seconds', async () => {
   await assertSucceeds(stampedAdd('alice', 'community_posts', communityPost('alice'), 'communityPost'));
   await assertFails(stampedAdd('alice', 'community_posts', communityPost('alice'), 'communityPost'));
@@ -792,11 +863,9 @@ test('C-02: Posting is limited to one every 30 seconds', async () => {
   await assertSucceeds(stampedAdd('alice', 'community_posts', communityPost('alice'), 'communityPost'));
 });
 
-test('C-03: Each person CAN like once and unlike, and counts move by exactly one', async () => {
-  await seedCommunityPost('p1', 'alice');
-  await assertSucceeds(likeAs('bob', 'p1', 1));
+test('C-03: No client can like, unlike or edit a post, and the old like counter cannot be moved', async () => {
+  await seedCommunityPost('p1', 'alice', { likes: 1 });
   await assertFails(likeAs('bob', 'p1', 1));
-  await assertSucceeds(likeAs('bob', 'p1', -1));
   await assertFails(likeAs('bob', 'p1', -1));
   const carol = testEnv.authenticatedContext('carol').firestore();
   await assertFails(carol.doc('community_posts/p1').update({ likes: 50 }));
@@ -940,6 +1009,541 @@ test('T-02: Typing CAN\'T be written once a conversation has ended', async () =>
   );
 });
 
+const roomGif = { id: 'abc123XYZ', url: 'https://media.giphy.com/media/abc123XYZ/giphy.gif', previewUrl: 'https://media.giphy.com/media/abc123XYZ/200w.gif', width: 400, height: 300 };
+
+test('GIF-02: no client, member or admin, can create or edit a room GIF message; a member CAN react, an admin CAN remove it, and listeners see it go', async () => {
+  // Members and the team cannot write GIF fields at all: only the server (Admin SDK) creates GIF messages.
+  await assertFails(stampedAdd('alice', 'public_room_messages', roomMessage('alice', { text: 'GIF', kind: 'gif', gif: roomGif }), 'publicRoom'));
+  await assertFails(stampedAdd('alice', 'public_room_messages', roomMessage('alice', { text: 'GIF', kind: 'gif', gif: { ...roomGif, url: 'https://evil.example/x.gif' } }), 'publicRoom'));
+  await seedAdmin();
+  await assertFails(adminDb().collection('public_room_messages').add({ ...roomMessage('cha', { text: 'GIF', kind: 'gif', gif: roomGif, team: true }), timestamp: now() }));
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc('public_room_messages/g1').set({ ...roomMessage('alice', { text: 'GIF', kind: 'gif', gif: roomGif }), timestamp: new Date() });
+  });
+  const alice = testEnv.authenticatedContext('alice').firestore();
+  const bob = testEnv.authenticatedContext('bob').firestore();
+  await assertFails(alice.doc('public_room_messages/g1').update({ gif: { ...roomGif, url: 'https://evil.example/x.gif' } }));
+  await assertFails(alice.doc('public_room_messages/g1').update({ kind: 'text' }));
+  await assertFails(alice.doc('public_room_messages/g1').delete());
+  await assertFails(bob.doc('public_room_messages/g1').delete());
+  await assertFails(testEnv.unauthenticatedContext().firestore().doc('public_room_messages/g1').get());
+
+  // Reactions still work on a GIF message.
+  const FV = firebase.firestore.FieldValue;
+  const batch = bob.batch();
+  batch.update(bob.doc('public_room_messages/g1'), { heart: FV.increment(1) });
+  batch.set(bob.doc('public_room_messages/g1/reactions/bob'), { type: 'heart', createdAt: now() });
+  await assertSucceeds(batch.commit());
+
+  // Members' live listeners get the GIF, then see it disappear when a moderator removes it.
+  const seen: string[][] = [];
+  let step!: () => void;
+  const next = () => new Promise<void>((resolve) => { step = resolve; });
+  let waiting = next();
+  const stop = bob.collection('public_room_messages').onSnapshot((snap: any) => { seen.push(snap.docs.map((d: any) => d.id)); step?.(); });
+  await waiting;
+  assert.deepEqual(seen[seen.length - 1], ['g1']);
+  waiting = next();
+  await assertSucceeds(adminDb().doc('public_room_messages/g1').delete());
+  await waiting;
+  assert.deepEqual(seen[seen.length - 1], []);
+  stop();
+});
+
+test('AR-01: only an admin can allow another birthday try; only that member can use it up; nobody can list them', async () => {
+  await seedAdmin();
+  const cha = adminDb();
+  const ana = testEnv.authenticatedContext('ana').firestore();
+  const ben = testEnv.authenticatedContext('ben').firestore();
+  const grant = (extra: Record<string, unknown> = {}) => ({ clearedBy: 'cha', clearedAt: now(), reportId: 'r1', ...extra });
+
+  // Members, even the locked one, cannot give themselves (or anyone) another try.
+  await assertFails(ana.doc('age_review_clearances/ana').set(grant({ clearedBy: 'ana' })));
+  await assertFails(ben.doc('age_review_clearances/ana').set(grant({ clearedBy: 'ben' })));
+  // An admin who is not signed in with Google is not an admin.
+  await assertFails(testEnv.authenticatedContext('cha').firestore().doc('age_review_clearances/ana').set(grant()));
+  // The admin grant must be signed with their own id and the server time, and carry nothing extra.
+  await assertFails(cha.doc('age_review_clearances/ana').set(grant({ clearedBy: 'someone-else' })));
+  await assertFails(cha.doc('age_review_clearances/ana').set(grant({ clearedAt: new Date() })));
+  await assertFails(cha.doc('age_review_clearances/ana').set(grant({ birthDate: '2000-01-01' })));
+  await assertSucceeds(cha.doc('age_review_clearances/ana').set(grant()));
+
+  // Only the member it is for (and the admin) can see it; no one can list them.
+  await assertSucceeds(ana.doc('age_review_clearances/ana').get());
+  await assertFails(ben.doc('age_review_clearances/ana').get());
+  await assertFails(cha.collection('age_review_clearances').get());
+  await assertFails(testEnv.unauthenticatedContext().firestore().doc('age_review_clearances/ana').get());
+
+  // The member cannot edit it, another member cannot use it up, and the member can.
+  await assertFails(ana.doc('age_review_clearances/ana').update({ clearedBy: 'ana' }));
+  await assertFails(ben.doc('age_review_clearances/ana').delete());
+  await assertSucceeds(ana.doc('age_review_clearances/ana').delete());
+  // Used up: it is gone, so a second birthday failure locks them again until an admin allows another try.
+  assert.equal((await assertSucceeds(ana.doc('age_review_clearances/ana').get())).exists, false);
+});
+
+// ------------------------------------------------------------------
+// Echoes: eight categories, and replies only where they belong
+// ------------------------------------------------------------------
+const REACTION_ONLY_KINDS = ['confession', 'vent', 'unsent'];
+const REPLY_KINDS = ['advice', 'thoughts', 'wins', 'gratitude', 'daydreams'];
+const ALL_KINDS = [...REACTION_ONLY_KINDS, ...REPLY_KINDS];
+const takesReplies = (kind: string) => REPLY_KINDS.includes(kind);
+
+/** An Echo written the way the app writes it: replies carry a counter, and their owner record remembers the kind. */
+function echoAs(uid: string, id: string, kind: string, over: { post?: Record<string, unknown>; owner?: Record<string, unknown> } = {}) {
+  const fs = testEnv.authenticatedContext(uid).firestore();
+  const batch = fs.batch();
+  batch.set(fs.doc(`unsaid/${id}`), {
+    kind, text: 'an anonymous echo', createdAt: firebase.firestore.FieldValue.serverTimestamp(), hugs: 0, same: 0, flags: 0,
+    ...(takesReplies(kind) ? { replyCount: 0 } : {}), ...over.post,
+  });
+  batch.set(fs.doc(`unsaid_owners/${id}`), takesReplies(kind) ? { authorId: uid, kind, seenReplies: 0, ...over.owner } : { authorId: uid, ...over.owner });
+  batch.set(fs.doc(`rate_limits/${uid}`), { unsaid: now() }, { merge: true });
+  return batch.commit();
+}
+
+/** An Echo that already exists (written with the rules off), as the app would have stored it. */
+async function seedEcho(id: string, author: string, kind: string, replyCount = 0) {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc(`unsaid/${id}`).set({ kind, text: 'seeded', createdAt: new Date(), hugs: 0, same: 0, flags: 0, ...(takesReplies(kind) ? { replyCount } : {}) });
+    await ctx.firestore().doc(`unsaid_owners/${id}`).set(takesReplies(kind) ? { authorId: author, kind, seenReplies: 0 } : { authorId: author });
+  });
+}
+
+const replyBatch = (uid: string, postId: string, replyId: string, text = 'You can do this!') => {
+  const fs = testEnv.authenticatedContext(uid).firestore();
+  const b = fs.batch();
+  b.set(fs.doc(`unsaid/${postId}/replies/${replyId}`), { text, createdAt: firebase.firestore.FieldValue.serverTimestamp() });
+  b.set(fs.doc(`unsaid_reply_owners/${replyId}`), { authorId: uid, postId });
+  b.update(fs.doc(`unsaid/${postId}`), { replyCount: firebase.firestore.FieldValue.increment(1), lastReply: replyId });
+  b.set(fs.doc(`rate_limits/${uid}`), { unsaidReply: now() }, { merge: true });
+  return { fs, batch: b };
+};
+const replyAsFull = (uid: string, postId: string, replyId: string, text?: string) => replyBatch(uid, postId, replyId, text).batch.commit();
+
+const deleteReplyBatch = (ctxDb: any, postId: string, replyId: string) => {
+  const b = ctxDb.batch();
+  b.delete(ctxDb.doc(`unsaid/${postId}/replies/${replyId}`));
+  b.delete(ctxDb.doc(`unsaid_reply_owners/${replyId}`));
+  b.update(ctxDb.doc(`unsaid/${postId}`), { replyCount: firebase.firestore.FieldValue.increment(-1), lastReply: replyId });
+  return b;
+};
+
+/** A reply that already exists on a post (rules off), with its owner record and the counter moved to match. */
+async function seedReply(postId: string, replyId: string, author: string) {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const fs = ctx.firestore();
+    const post = await fs.doc(`unsaid/${postId}`).get();
+    await fs.doc(`unsaid/${postId}/replies/${replyId}`).set({ text: 'seeded reply', createdAt: new Date() });
+    await fs.doc(`unsaid_reply_owners/${replyId}`).set({ authorId: author, postId });
+    await fs.doc(`unsaid/${postId}`).update({ replyCount: (post.data()!?.replyCount ?? 0) + 1 });
+  });
+}
+
+test('EC-01: all eight categories CAN be published anonymously, and only those eight', async () => {
+  const authors = ['alice', 'bob', 'carol', 'cha', 'dana', 'dave', 'eve', 'ivy'];
+  for (const [i, kind] of ALL_KINDS.entries()) await assertSucceeds(echoAs(authors[i], `e-${kind}`, kind));
+  const reader = testEnv.authenticatedContext('erin').firestore();
+  for (const kind of ALL_KINDS) {
+    const snap = await assertSucceeds(reader.doc(`unsaid/e-${kind}`).get());
+    assert.equal(snap.data()!.kind, kind);
+    assert.ok(!('authorId' in snap.data()!), `${kind}: the public post leaks no author`);
+    assert.equal('replyCount' in snap.data()!, takesReplies(kind), `${kind}: only categories that take replies carry a reply counter`);
+  }
+  // Anything else is refused: an unknown kind, an author field, and a reply counter on a reactions-only category.
+  await assertFails(echoAs('fay', 'e-rant', 'rant'));
+  await assertFails(echoAs('fay', 'e-leak', 'wins', { post: { authorId: 'fay' } }));
+  for (const kind of REACTION_ONLY_KINDS) await assertFails(echoAs('fay', `e-bad-${kind}`, kind, { post: { replyCount: 0 } }));
+  // A reply counter must start at zero, and the owner record cannot lie about the kind or pre-set what the author has seen.
+  await assertFails(echoAs('fay', 'e-count', 'wins', { post: { replyCount: 5 } }));
+  await assertFails(echoAs('fay', 'e-kindlie', 'wins', { owner: { kind: 'vent' } }));
+  await assertFails(echoAs('fay', 'e-seen', 'wins', { owner: { seenReplies: 3 } }));
+});
+
+test('EC-02: replies CAN be posted on Need Advice, Random Thoughts, Little Wins, Gratitude and Daydreams, in order, with the count going up', async () => {
+  const repliers = ['bob', 'carol', 'cha', 'dana', 'fay'];
+  for (const [i, kind] of REPLY_KINDS.entries()) {
+    await seedEcho(`r-${kind}`, 'alice', kind);
+    await assertSucceeds(replyAsFull(repliers[i], `r-${kind}`, `reply-${kind}-0001`, `A kind word on ${kind}`));
+    const reader = testEnv.authenticatedContext('erin').firestore();
+    const post = await assertSucceeds(reader.doc(`unsaid/r-${kind}`).get());
+    assert.equal(post.data()!.replyCount, 1, `${kind}: the counter went up`);
+    const replies = await assertSucceeds(reader.collection(`unsaid/r-${kind}/replies`).orderBy('createdAt', 'asc').get());
+    assert.equal(replies.size, 1);
+    assert.deepEqual(Object.keys(replies.docs[0].data()!).sort(), ['createdAt', 'text'], `${kind}: a reply is just text and a time, so it is anonymous`);
+  }
+  // Several replies, one after another (past the 5 second slow mode), stay in order.
+  await seedStamp('bob', 'unsaidReply', 10);
+  await assertSucceeds(replyAsFull('bob', 'r-advice', 'reply-advice-0002', 'Second reply'));
+  const post = await assertSucceeds(testEnv.authenticatedContext('erin').firestore().doc('unsaid/r-advice').get());
+  assert.equal(post.data()!.replyCount, 2);
+});
+
+test('EC-03: replies are REFUSED on Confession, Vent and Unsent Letters, whatever the client tries', async () => {
+  let n = 0;
+  for (const kind of REACTION_ONLY_KINDS) {
+    const id = `n-${kind}`;
+    await seedEcho(id, 'alice', kind);
+    const replier = ['bob', 'carol', 'cha', 'dana'][n++];
+    // The full, correctly formed reply batch is refused...
+    await assertFails(replyAsFull(replier, id, `reply-${kind}-0001`));
+    // ...the reply on its own, with no counter change, is refused...
+    const fs = testEnv.authenticatedContext(replier).firestore();
+    await assertFails(fs.doc(`unsaid/${id}/replies/reply-${kind}-0002`).set({ text: 'sneaky', createdAt: now() }));
+    // ...and so is a reply counter appearing on the post (alone, or with a reply).
+    await assertFails(fs.doc(`unsaid/${id}`).update({ replyCount: 1, lastReply: `reply-${kind}-0003` }));
+    // The owner record of a reply that cannot exist is refused too.
+    await assertFails(fs.doc('unsaid_reply_owners/reply-' + kind + '-0004').set({ authorId: replier, postId: id }));
+    const snap = await assertSucceeds(testEnv.authenticatedContext('erin').firestore().doc(`unsaid/${id}`).get());
+    assert.ok(!('replyCount' in snap.data()!), `${kind}: still no reply counter`);
+    // Reactions still work on it.
+    await assertSucceeds(reactAs('erin', id, 'hugs'));
+  }
+  // Even a post of a reactions-only kind that someone forced a reply counter onto (rules off) cannot take a reply.
+  await testEnv.withSecurityRulesDisabled(async (ctx) => { await ctx.firestore().doc('unsaid/n-confession').update({ replyCount: 0 }); });
+  await seedStamp('bob', 'unsaidReply', 60);
+  await assertFails(replyAsFull('bob', 'n-confession', 'reply-forced-0001'));
+});
+
+test('EC-04: unauthorized replies are refused: not signed in, not an adult member, suspended, too fast, forged counter, wrong owner', async () => {
+  await seedEcho('a1', 'alice', 'advice');
+  // Not signed in; not an eligible member (no adult birthday / profile on file).
+  const anon = testEnv.unauthenticatedContext().firestore();
+  await assertFails(anon.doc('unsaid/a1/replies/reply-anon-0001').set({ text: 'hi', createdAt: now() }));
+  await assertFails(replyAsFull('zed', 'a1', 'reply-zed-00001'));
+  // Suspended members cannot reply.
+  await testEnv.withSecurityRulesDisabled(async (ctx) => { await ctx.firestore().doc('suspensions/bob').set({ source: 'admin', reason: 'x', createdAt: new Date() }); });
+  await assertFails(replyAsFull('bob', 'a1', 'reply-bob-00001'));
+
+  // A counter that moves without a reply, by two, or with the wrong reply id.
+  const carol = testEnv.authenticatedContext('carol').firestore();
+  const inflate = carol.batch();
+  inflate.update(carol.doc('unsaid/a1'), { replyCount: firebase.firestore.FieldValue.increment(1), lastReply: 'reply-fake-0001' });
+  inflate.set(carol.doc('rate_limits/carol'), { unsaidReply: now() }, { merge: true });
+  await assertFails(inflate.commit());
+  const byTwo = replyBatch('carol', 'a1', 'reply-two-00001');
+  byTwo.batch.update(byTwo.fs.doc('unsaid/a1'), { replyCount: firebase.firestore.FieldValue.increment(1) });
+  await assertFails(byTwo.batch.commit());
+  const wrongId = carol.batch();
+  wrongId.set(carol.doc('unsaid/a1/replies/reply-real-00001'), { text: 'x', createdAt: now() });
+  wrongId.set(carol.doc('unsaid_reply_owners/reply-real-00001'), { authorId: 'carol', postId: 'a1' });
+  wrongId.update(carol.doc('unsaid/a1'), { replyCount: firebase.firestore.FieldValue.increment(1), lastReply: 'reply-other-0001' });
+  wrongId.set(carol.doc('rate_limits/carol'), { unsaidReply: now() }, { merge: true });
+  await assertFails(wrongId.commit());
+
+  // An owner record in someone else's name; a reply with extra fields, a client-chosen time, no text or too much text.
+  const forged = replyBatch('carol', 'a1', 'reply-forge-0001');
+  forged.batch.set(forged.fs.doc('unsaid_reply_owners/reply-forge-0001'), { authorId: 'bob', postId: 'a1' });
+  await assertFails(forged.batch.commit());
+  for (const [i, bad] of [{ text: 'x', createdAt: now(), authorId: 'carol' }, { text: 'x', createdAt: new Date() }, { createdAt: now() }, { text: '', createdAt: now() }, { text: 'x'.repeat(301), createdAt: now() }].entries()) {
+    const id = `reply-bad-${String(i).padStart(5, '0')}`;
+    const b = carol.batch();
+    b.set(carol.doc(`unsaid/a1/replies/${id}`), bad);
+    b.set(carol.doc(`unsaid_reply_owners/${id}`), { authorId: 'carol', postId: 'a1' });
+    b.update(carol.doc('unsaid/a1'), { replyCount: firebase.firestore.FieldValue.increment(1), lastReply: id });
+    b.set(carol.doc('rate_limits/carol'), { unsaidReply: now() }, { merge: true });
+    await assertFails(b.commit());
+  }
+
+  // Slow mode: a second reply within five seconds is refused; later it is fine. And a reply cannot be edited afterwards.
+  await assertSucceeds(replyAsFull('dana', 'a1', 'reply-dana-00001'));
+  await assertFails(replyAsFull('dana', 'a1', 'reply-dana-00002'));
+  await seedStamp('dana', 'unsaidReply', 10);
+  await assertSucceeds(replyAsFull('dana', 'a1', 'reply-dana-00003'));
+  await assertFails(testEnv.authenticatedContext('dana').firestore().doc('unsaid/a1/replies/reply-dana-00001').update({ text: 'edited' }));
+  const post = await assertSucceeds(testEnv.authenticatedContext('erin').firestore().doc('unsaid/a1').get());
+  assert.equal(post.data()!.replyCount, 2, 'only the two real replies were counted');
+});
+
+test('EC-05: members CAN delete their own replies and posts, nobody else can, and the counter follows', async () => {
+  await seedEcho('w1', 'alice', 'wins');
+  await seedReply('w1', 'reply-bob-00001', 'bob');
+  await seedReply('w1', 'reply-carol-0001', 'carol');
+  const bob = testEnv.authenticatedContext('bob').firestore();
+  const carol = testEnv.authenticatedContext('carol').firestore();
+  // Someone else's reply, and the post's own author, cannot delete a reply that is not theirs.
+  await assertFails(deleteReplyBatch(carol, 'w1', 'reply-bob-00001').commit());
+  await assertFails(deleteReplyBatch(testEnv.authenticatedContext('alice').firestore(), 'w1', 'reply-bob-00001').commit());
+  // Leaving the owner record alone does not help a stranger: a reply cannot be deleted and the counter lowered by anyone but its writer.
+  for (const stranger of [carol, testEnv.authenticatedContext('alice').firestore()]) {
+    const sneaky = stranger.batch();
+    sneaky.delete(stranger.doc('unsaid/w1/replies/reply-bob-00001'));
+    sneaky.update(stranger.doc('unsaid/w1'), { replyCount: firebase.firestore.FieldValue.increment(-1), lastReply: 'reply-bob-00001' });
+    await assertFails(sneaky.commit());
+  }
+  // The counter cannot be lowered without really deleting a reply of one's own, or at all by a stranger.
+  await assertFails(bob.doc('unsaid/w1').update({ replyCount: firebase.firestore.FieldValue.increment(-1), lastReply: 'reply-carol-0001' }));
+  await assertFails(carol.doc('unsaid/w1').update({ replyCount: firebase.firestore.FieldValue.increment(-1), lastReply: 'reply-carol-0001' }));
+  // The reply alone, with no counter change, cannot be deleted.
+  await assertFails(bob.doc('unsaid/w1/replies/reply-bob-00001').delete());
+  // The author of a reply deletes it: the reply, its owner record and one off the counter, together.
+  await assertSucceeds(deleteReplyBatch(bob, 'w1', 'reply-bob-00001').commit());
+  assert.equal((await assertSucceeds(bob.doc('unsaid/w1').get())).data()!.replyCount, 1);
+  assert.equal((await assertSucceeds(bob.doc('unsaid/w1/replies/reply-bob-00001').get())).exists, false);
+  // A moderator can remove any reply, but still cannot read who wrote it.
+  await seedAdmin();
+  const cha = adminDb();
+  await assertFails(cha.doc('unsaid_reply_owners/reply-carol-0001').get());
+  await assertSucceeds(deleteReplyBatch(cha, 'w1', 'reply-carol-0001').commit());
+  assert.equal((await assertSucceeds(bob.doc('unsaid/w1').get())).data()!.replyCount, 0);
+  // The author deletes their own post (with its owner record), as before.
+  const alice = testEnv.authenticatedContext('alice').firestore();
+  const del = alice.batch();
+  del.delete(alice.doc('unsaid/w1'));
+  del.delete(alice.doc('unsaid_owners/w1'));
+  await assertSucceeds(del.commit());
+});
+
+test('EC-06: a reply\'s author stays private, and an author can mark the replies they have seen (and nothing else)', async () => {
+  await seedEcho('d1', 'alice', 'daydreams');
+  await seedReply('d1', 'reply-bob-00001', 'bob');
+  await seedReply('d1', 'reply-carol-0001', 'carol');
+  const alice = testEnv.authenticatedContext('alice').firestore();
+  const bob = testEnv.authenticatedContext('bob').firestore();
+  // Only a reply's own writer can read its owner record: not another member, and not the post's author.
+  await assertSucceeds(bob.doc('unsaid_reply_owners/reply-bob-00001').get());
+  await assertFails(alice.doc('unsaid_reply_owners/reply-bob-00001').get());
+  await assertFails(testEnv.authenticatedContext('erin').firestore().collection('unsaid_reply_owners').get());
+  await assertFails(alice.collection('unsaid_reply_owners').where('postId', '==', 'd1').get());
+  await assertSucceeds(bob.collection('unsaid_reply_owners').where('authorId', '==', 'bob').where('postId', '==', 'd1').get());
+  // Nobody can claim an existing reply.
+  await assertFails(testEnv.authenticatedContext('erin').firestore().doc('unsaid_reply_owners/reply-bob-00001').set({ authorId: 'erin', postId: 'd1' }));
+
+  // The post's author can list their own posts and mark replies as seen, up to the real count.
+  await assertSucceeds(alice.collection('unsaid_owners').where('authorId', '==', 'alice').get());
+  await assertSucceeds(alice.doc('unsaid_owners/d1').update({ seenReplies: 2 }));
+  await assertFails(alice.doc('unsaid_owners/d1').update({ seenReplies: 3 }));
+  await assertFails(alice.doc('unsaid_owners/d1').update({ seenReplies: -1 }));
+  await assertFails(alice.doc('unsaid_owners/d1').update({ authorId: 'bob' }));
+  await assertFails(alice.doc('unsaid_owners/d1').update({ seenReplies: 1, kind: 'vent' }));
+  // Nobody else can touch that record.
+  await assertFails(bob.doc('unsaid_owners/d1').update({ seenReplies: 1 }));
+});
+
+test('EC-07: existing Echoes and reactions are untouched: old posts read, react, flag and delete as before, and new kinds react too', async () => {
+  // An Echo written before the new categories existed: a vent with no reply counter, and an owner record with only the author.
+  await seedUnsaid('old1', 'alice');
+  await testEnv.withSecurityRulesDisabled(async (ctx) => { await ctx.firestore().doc('unsaid/old2').set({ kind: 'confession', text: 'old', createdAt: new Date(), expiresAt: new Date(Date.now() + 48 * HOUR), hugs: 1, same: 0, flags: 0 }); await ctx.firestore().doc('unsaid_owners/old2').set({ authorId: 'alice' }); });
+  const bob = testEnv.authenticatedContext('bob').firestore();
+  assert.equal((await assertSucceeds(bob.doc('unsaid/old1').get())).data()!.kind, 'vent');
+  assert.equal((await assertSucceeds(bob.doc('unsaid/old2').get())).data()!.hugs, 1);
+  await assertSucceeds(reactAs('bob', 'old1', 'felt'));
+  await assertSucceeds(reactAs('carol', 'old2', 'hugs'));
+  // Flagging still works, on old and new kinds.
+  await seedEcho('new1', 'dana', 'advice');
+  for (const [uid, id] of [['bob', 'old1'], ['carol', 'new1']] as const) {
+    const fs = testEnv.authenticatedContext(uid).firestore();
+    const b = fs.batch();
+    b.update(fs.doc(`unsaid/${id}`), { flags: firebase.firestore.FieldValue.increment(1) });
+    b.set(fs.doc(`unsaid/${id}/flags/${uid}`), { createdAt: now() });
+    await assertSucceeds(b.commit());
+  }
+  // Reactions work on every new category, including those that take replies (whose counter must not get in the way).
+  let i = 0;
+  for (const kind of ['unsent', 'thoughts', 'wins', 'gratitude', 'daydreams']) {
+    await seedEcho(`k-${kind}`, 'dana', kind);
+    await assertSucceeds(reactAs(['erin', 'fay', 'gail', 'hana', 'jo'][i++], `k-${kind}`, 'hugs'));
+  }
+  // The author of an old post can still delete it.
+  const alice = testEnv.authenticatedContext('alice').firestore();
+  const del = alice.batch();
+  del.delete(alice.doc('unsaid/old2'));
+  del.delete(alice.doc('unsaid_owners/old2'));
+  await assertSucceeds(del.commit());
+});
+
+test('EC-08: the rules list the same eight categories and the same five reply categories as the app', async () => {
+  const rules = fs.readFileSync('./firestore.rules', 'utf8');
+  const list = (name: string) => [...(rules.match(new RegExp(`function ${name}\\(\\) \\{\\s*return \\[([^\\]]+)\\]`))?.[1].matchAll(/'([a-z]+)'/g) ?? [])].map((m) => m[1]);
+  assert.deepEqual([...list('unsaidKinds')].sort(), [...ALL_KINDS].sort());
+  assert.deepEqual([...list('unsaidReplyKinds')].sort(), [...REPLY_KINDS].sort());
+});
+
+test('EC-09: an Echo CAN carry no mood, one mood or two, but never a third, a repeat, an unknown mood or a malformed list', async () => {
+  await assertSucceeds(echoAs('alice', 'm-none', 'vent'));
+  await assertSucceeds(echoAs('bob', 'm-one', 'wins', { post: { moodTags: ['hopeful'] } }));
+  await assertSucceeds(echoAs('carol', 'm-two', 'advice', { post: { moodTags: ['in-love', 'feeling-myself'] } }));
+  const reader = testEnv.authenticatedContext('erin').firestore();
+  assert.deepEqual((await assertSucceeds(reader.doc('unsaid/m-two').get())).data()!.moodTags, ['in-love', 'feeling-myself']);
+  assert.ok(!('moodTags' in (await assertSucceeds(reader.doc('unsaid/m-none').get())).data()!), 'an Echo without a mood has no field');
+  await assertFails(echoAs('dana', 'm-three', 'vent', { post: { moodTags: ['happy', 'silly', 'chill'] } }));
+  await assertFails(echoAs('dave', 'm-repeat', 'vent', { post: { moodTags: ['happy', 'happy'] } }));
+  await assertFails(echoAs('eve', 'm-unknown', 'vent', { post: { moodTags: ['furious'] } }));
+  await assertFails(echoAs('ivy', 'm-empty', 'vent', { post: { moodTags: [] } }));
+  await assertFails(echoAs('fay', 'm-string', 'vent', { post: { moodTags: 'happy' } }));
+  await assertFails(echoAs('gail', 'm-mixed', 'vent', { post: { moodTags: ['happy', 7] } }));
+  // A mood is not a category: it does not unlock replies.
+  await assertFails(echoAs('hana', 'm-reply', 'vent', { post: { moodTags: ['happy'], replyCount: 0 } }));
+});
+
+test('EC-10: the rules list the same 24 moods as the app', async () => {
+  const rules = fs.readFileSync('./firestore.rules', 'utf8');
+  const listed = [...(rules.match(/function unsaidMoods\(\) \{\s*return \[([^\]]+)\]/)?.[1].matchAll(/'([a-z-]+)'/g) ?? [])].map((m) => m[1]);
+  const { MOOD_IDS } = await import('../src/utils/echoMoods.ts');
+  assert.equal(MOOD_IDS.length, 24);
+  assert.deepEqual([...listed].sort(), [...MOOD_IDS].sort());
+});
+
+// ---------------------------------------------------------------------------------------------------- Echo notifications
+const FVn = () => firebase.firestore.FieldValue.serverTimestamp();
+async function replyTime(postId: string, replyId: string) {
+  let t: unknown;
+  await testEnv.withSecurityRulesDisabled(async (ctx) => { t = (await ctx.firestore().doc(`unsaid/${postId}/replies/${replyId}`).get()).data()!.createdAt; });
+  return t;
+}
+/** Writes echo_notifications/{owner}/items/{id} as `uid`, the way the app does. */
+const notifyAs = (uid: string, id: string, data: Record<string, unknown>, owner: string = uid) =>
+  testEnv.authenticatedContext(uid).firestore().doc(`echo_notifications/${owner}/items/${id}`).set({ read: false, createdAt: FVn(), ...data });
+async function replyNote(uid: string, postId: string, replyId: string, kind: string, over: Record<string, unknown> = {}, id = `reply_${replyId}`, owner = uid) {
+  return notifyAs(uid, id, { type: 'reply', postId, kind, replyId, preview: 'You can do it', eventAt: await replyTime(postId, replyId), ...over }, owner);
+}
+async function addReactions(postId: string, counts: Record<string, number>) {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => { await ctx.firestore().doc(`unsaid/${postId}`).update(counts); });
+}
+
+test('EN-01: the author CAN record a reply notification on each of the five reply categories, and only they can read it', async () => {
+  for (const kind of REPLY_KINDS) {
+    await seedEcho(`n-${kind}`, 'alice', kind);
+    await seedReply(`n-${kind}`, `reply-bob-${kind}`, 'bob');
+    await assertSucceeds(replyNote('alice', `n-${kind}`, `reply-bob-${kind}`, kind));
+  }
+  const mine = await assertSucceeds(testEnv.authenticatedContext('alice').firestore().collection('echo_notifications/alice/items').get());
+  assert.equal(mine.size, 5);
+  for (const stranger of ['bob', 'carol']) {
+    await assertFails(testEnv.authenticatedContext(stranger).firestore().collection('echo_notifications/alice/items').get());
+    await assertFails(testEnv.authenticatedContext(stranger).firestore().doc('echo_notifications/alice/items/reply_reply-bob-wins').get());
+  }
+  await assertFails(testEnv.unauthenticatedContext().firestore().collection('echo_notifications/alice/items').get());
+  // Nothing in a notification names the replier or reactor.
+  for (const d of mine.docs) assert.deepEqual(Object.keys(d.data()).sort(), ['createdAt', 'eventAt', 'kind', 'postId', 'preview', 'read', 'replyId', 'type'], 'only event fields: no author, replier or reactor id');
+});
+
+test('EN-02: there is NO reply notification on a category that takes no replies, whatever is claimed', async () => {
+  for (const kind of REACTION_ONLY_KINDS) {
+    await seedEcho(`x-${kind}`, 'alice', kind);
+    // Even with a reply document forced in with the rules off, the category cannot be notified.
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await ctx.firestore().doc(`unsaid/x-${kind}/replies/reply-forced-${kind}`).set({ text: 'forced', createdAt: new Date() });
+      await ctx.firestore().doc(`unsaid_reply_owners/reply-forced-${kind}`).set({ authorId: 'bob', postId: `x-${kind}` });
+    });
+    await assertFails(replyNote('alice', `x-${kind}`, `reply-forced-${kind}`, kind));
+  }
+});
+
+test('EN-03: NO self-notification: a reply the author wrote themselves never notifies them', async () => {
+  await seedEcho('self1', 'alice', 'advice');
+  await seedReply('self1', 'reply-alice-self1', 'alice');
+  await assertFails(replyNote('alice', 'self1', 'reply-alice-self1', 'advice'));
+});
+
+test('EN-04: notifications CANNOT be forged: not into another list, not by a non-author, not for made-up events', async () => {
+  await seedEcho('f1', 'alice', 'advice');
+  await seedReply('f1', 'reply-bob-forge1', 'bob');
+  // Bob (or anyone) writing into Alice's list.
+  await assertFails(replyNote('bob', 'f1', 'reply-bob-forge1', 'advice', {}, 'reply_reply-bob-forge1', 'alice'));
+  // Bob writing into his own list about an Echo that is not his.
+  await assertFails(replyNote('bob', 'f1', 'reply-bob-forge1', 'advice'));
+  // The real author, but: a reply that does not exist, a wrong category, a wrong time, a wrong id, extra fields, already read.
+  await assertFails(notifyAs('alice', 'reply_reply-nope-0001', { type: 'reply', postId: 'f1', kind: 'advice', replyId: 'reply-nope-0001', preview: 'x', eventAt: new Date() }));
+  await assertFails(replyNote('alice', 'f1', 'reply-bob-forge1', 'wins'));
+  await assertFails(replyNote('alice', 'f1', 'reply-bob-forge1', 'advice', { eventAt: new Date(0) }));
+  await assertFails(replyNote('alice', 'f1', 'reply-bob-forge1', 'advice', {}, 'reply_somethingelse'));
+  await assertFails(replyNote('alice', 'f1', 'reply-bob-forge1', 'advice', { actorId: 'bob' }));
+  await assertFails(replyNote('alice', 'f1', 'reply-bob-forge1', 'advice', { read: true }));
+  await assertFails(replyNote('alice', 'f1', 'reply-bob-forge1', 'advice', { preview: 'x'.repeat(200) }));
+  await assertFails(replyNote('alice', 'f1', 'reply-bob-forge1', 'advice', { createdAt: new Date(0) }));
+  // An Echo that does not exist.
+  await assertFails(notifyAs('alice', 'reply_reply-bob-forge1', { type: 'reply', postId: 'ghost', kind: 'advice', replyId: 'reply-bob-forge1', preview: 'x', eventAt: new Date() }));
+  // And the genuine one still works.
+  await assertSucceeds(replyNote('alice', 'f1', 'reply-bob-forge1', 'advice'));
+});
+
+test('EN-05: one event, one notification: a second record for the same reply is refused, even after it was read', async () => {
+  await seedEcho('d1', 'alice', 'wins');
+  await seedReply('d1', 'reply-bob-dupe01', 'bob');
+  await assertSucceeds(replyNote('alice', 'd1', 'reply-bob-dupe01', 'wins'));
+  await assertFails(replyNote('alice', 'd1', 'reply-bob-dupe01', 'wins'));
+  const alice = testEnv.authenticatedContext('alice').firestore();
+  await assertSucceeds(alice.doc('echo_notifications/alice/items/reply_reply-bob-dupe01').update({ read: true }));
+  await assertFails(replyNote('alice', 'd1', 'reply-bob-dupe01', 'wins'));
+  assert.equal((await assertSucceeds(alice.collection('echo_notifications/alice/items').get())).size, 1);
+});
+
+test('EN-06: read state: the owner CAN mark one read, only that field and only to read; nobody can delete or edit anything else', async () => {
+  await seedEcho('r1', 'alice', 'gratitude');
+  await seedReply('r1', 'reply-bob-read01', 'bob');
+  await assertSucceeds(replyNote('alice', 'r1', 'reply-bob-read01', 'gratitude'));
+  const ref = 'echo_notifications/alice/items/reply_reply-bob-read01';
+  const alice = testEnv.authenticatedContext('alice').firestore();
+  await assertFails(testEnv.authenticatedContext('bob').firestore().doc(ref).update({ read: true }));
+  await assertFails(alice.doc(ref).update({ preview: 'changed' }));
+  await assertFails(alice.doc(ref).update({ read: true, preview: 'changed' }));
+  await assertFails(alice.doc(ref).update({ postId: 'other' }));
+  await assertSucceeds(alice.doc(ref).update({ read: true }));
+  await assertFails(alice.doc(ref).update({ read: false }));
+  await assertFails(alice.doc(ref).delete());
+  await assertFails(testEnv.authenticatedContext('bob').firestore().doc(ref).delete());
+});
+
+test('EN-07: a milestone CAN be recorded once the reactions really reach it, for any category, and never before or with a wrong id', async () => {
+  await seedEcho('m1', 'alice', 'vent');
+  const note = (threshold: number, over: Record<string, unknown> = {}, id = `milestone_m1_${threshold}`, uid = 'alice') =>
+    notifyAs(uid, id, { type: 'milestone', postId: 'm1', kind: 'vent', threshold, ...over });
+  await assertFails(note(10)); // no reactions yet
+  await addReactions('m1', { hugs: 4, felt: 3, cry: 2 });
+  await assertFails(note(10)); // 9 so far
+  await addReactions('m1', { same: 1 });
+  await assertSucceeds(note(10));
+  await assertFails(note(10)); // once only
+  await assertFails(note(25)); // not reached
+  await assertFails(note(11, {}, 'milestone_m1_11')); // not an approved threshold
+  await assertFails(note(10, {}, 'milestone_m1_25')); // the id must match
+  await assertFails(note(25, { preview: 'x' })); // nothing but a milestone's own fields
+  await assertFails(note(10, {}, 'milestone_m1_10', 'bob')); // not the author
+  await assertFails(notifyAs('bob', 'milestone_m1_10', { type: 'milestone', postId: 'm1', kind: 'vent', threshold: 10 }, 'alice'));
+  await addReactions('m1', { hugs: 44 }); // 50 in all
+  await assertSucceeds(note(25));
+  await assertSucceeds(note(50));
+  await assertFails(note(100));
+});
+
+test('EN-08: deleted Echoes and replies: nothing can be recorded for them, and what was recorded stays readable', async () => {
+  await seedEcho('g1', 'alice', 'daydreams');
+  await seedReply('g1', 'reply-bob-gone001', 'bob');
+  await seedReply('g1', 'reply-bob-gone002', 'bob');
+  await assertSucceeds(replyNote('alice', 'g1', 'reply-bob-gone001', 'daydreams'));
+  const t2 = await replyTime('g1', 'reply-bob-gone002');
+  // The second reply is deleted before the author's device records it.
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc('unsaid/g1/replies/reply-bob-gone002').delete();
+    await ctx.firestore().doc('unsaid_reply_owners/reply-bob-gone002').delete();
+  });
+  await assertFails(notifyAs('alice', 'reply_reply-bob-gone002', { type: 'reply', postId: 'g1', kind: 'daydreams', replyId: 'reply-bob-gone002', preview: 'x', eventAt: t2 }));
+  // The Echo itself is deleted: the earlier notification is still the author's to read, and no new one can be made.
+  await testEnv.withSecurityRulesDisabled(async (ctx) => { await ctx.firestore().doc('unsaid/g1').delete(); });
+  await assertSucceeds(testEnv.authenticatedContext('alice').firestore().doc('echo_notifications/alice/items/reply_reply-bob-gone001').get());
+  await assertFails(notifyAs('alice', 'milestone_g1_10', { type: 'milestone', postId: 'g1', kind: 'daydreams', threshold: 10 }));
+});
+
+test('EN-09: preferences are private, only two true/false switches', async () => {
+  const alice = testEnv.authenticatedContext('alice').firestore();
+  await assertSucceeds(alice.doc('echo_notifications/alice').set({ replies: false, milestones: true }));
+  assert.equal((await assertSucceeds(alice.doc('echo_notifications/alice').get())).data()!.replies, false);
+  await assertFails(testEnv.authenticatedContext('bob').firestore().doc('echo_notifications/alice').get());
+  await assertFails(testEnv.authenticatedContext('bob').firestore().doc('echo_notifications/alice').set({ replies: true, milestones: true }));
+  await assertFails(alice.doc('echo_notifications/alice').set({ replies: 'yes', milestones: true }));
+  await assertFails(alice.doc('echo_notifications/alice').set({ replies: true, milestones: true, comfort: true }));
+  await assertFails(alice.doc('echo_notifications/alice').set({ replies: true }));
+});
+
+test('EN-10: Signals stays server-only: the Signals inbox is still unreadable by others and unwritable by its owner', async () => {
+  await assertFails(testEnv.authenticatedContext('bob').firestore().doc('signalsInbox/alice').get());
+  await assertFails(testEnv.authenticatedContext('alice').firestore().doc('signalsInbox/alice').set({ rev: 1 }));
+  await assertFails(testEnv.authenticatedContext('alice').firestore().doc('echo_notifications/alice/items/signal_x').set({ read: false, createdAt: FVn(), type: 'signal', postId: 'x', kind: 'vent' }));
+});
+
 test('RX-01: Room reactions CAN be added once per person, changed only by one counter, and removed', async () => {
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
     await ctx.firestore().doc('public_room_messages/m1').set({ ...roomMessage('alice'), timestamp: new Date() });
@@ -1009,6 +1613,7 @@ function teamReply(uid: string, text: string, fs = adminDb()) {
   batch.set(fs.collection(`support_threads/${uid}/messages`).doc(), { from: 'team', text, timestamp: now() });
   batch.update(fs.doc(`support_threads/${uid}`), {
     lastMessage: text.slice(0, 140), lastFrom: 'team', updatedAt: now(), unreadForUser: true, unreadForTeam: false,
+    teamMessageCount: firebase.firestore.FieldValue.increment(1),
   });
   return batch.commit();
 }
@@ -1050,6 +1655,95 @@ test('S-03: Admins CAN reply as the team and mark threads read; members see the 
   await assertFails(teamReply('ivy', 'not staff', eve));
   const msgs = await testEnv.authenticatedContext('ivy').firestore().collection('support_threads/ivy/messages').get();
   assert.equal(msgs.docs.filter((d) => d.data().from === 'team').length, 1);
+});
+
+test('S-03b: Unread reply counts: the team raises the count by one per reply, the member can only read up to what exists, nobody else can touch it', async () => {
+  await seedAdmin();
+  const ivy = testEnv.authenticatedContext('ivy').firestore();
+  const eve = testEnv.authenticatedContext('eve').firestore();
+  await assertSucceeds(supportSend('ivy', 'Help please'));
+  await assertSucceeds(teamReply('ivy', 'First reply'));
+  await assertSucceeds(teamReply('ivy', 'Second reply'));
+  const thread = await ivy.doc('support_threads/ivy').get();
+  assert.equal(thread.data()?.teamMessageCount, 2);
+  assert.equal(thread.data()?.readTeamCount ?? 0, 0);
+  // A member cannot touch either counter by sending a message (so their own messages can never count as unread replies).
+  await assertFails(ivy.doc('support_threads/ivy').set(
+    { lastMessage: 'Thanks!', lastFrom: 'user', updatedAt: now(), unreadForTeam: true, teamMessageCount: 0 }, { merge: true }));
+  await assertFails(ivy.doc('support_threads/ivy').update({ teamMessageCount: 0 }));
+  await assertFails(ivy.doc('support_threads/ivy').update({ unreadForUser: false, teamMessageCount: 0 }));
+  // Reading: forward only, never past the replies that exist.
+  await assertFails(ivy.doc('support_threads/ivy').update({ unreadForUser: false, readTeamCount: 3 }));
+  await assertSucceeds(ivy.doc('support_threads/ivy').update({ unreadForUser: false, readTeamCount: 1 }));
+  await assertFails(ivy.doc('support_threads/ivy').update({ unreadForUser: false, readTeamCount: 0 }));
+  await assertSucceeds(ivy.doc('support_threads/ivy').update({ unreadForUser: false, readTeamCount: 2 }));
+  // The team cannot skip numbers, and a different member can read or change nothing on this thread.
+  await assertFails(adminDb().doc('support_threads/ivy').update({
+    lastMessage: 'x', lastFrom: 'team', updatedAt: now(), unreadForUser: true, unreadForTeam: false,
+    teamMessageCount: firebase.firestore.FieldValue.increment(5),
+  }));
+  await assertFails(eve.doc('support_threads/ivy').get());
+  await assertFails(eve.doc('support_threads/ivy').update({ unreadForUser: false, readTeamCount: 2 }));
+  await assertFails(eve.doc('support_threads/ivy').update({ teamMessageCount: 99 }));
+});
+
+test('S-03c: Threads from before the counters existed keep working: a reply without a counter, and a member clearing only the flag', async () => {
+  await seedAdmin();
+  const ivy = testEnv.authenticatedContext('ivy').firestore();
+  await assertSucceeds(supportSend('ivy', 'Old thread'));
+  // The older team reply shape (no counter) is still accepted...
+  const cha = adminDb();
+  const legacyReply = cha.batch();
+  legacyReply.set(cha.collection('support_threads/ivy/messages').doc(), { from: 'team', text: 'old style', timestamp: now() });
+  legacyReply.update(cha.doc('support_threads/ivy'), { lastMessage: 'old style', lastFrom: 'team', updatedAt: now(), unreadForUser: true, unreadForTeam: false });
+  await assertSucceeds(legacyReply.commit());
+  const thread = await ivy.doc('support_threads/ivy').get();
+  assert.equal(thread.data()?.teamMessageCount, undefined);
+  // ...the member clears just the flag like before, and cannot invent a read count when no replies are counted.
+  await assertFails(ivy.doc('support_threads/ivy').update({ unreadForUser: false, readTeamCount: 1 }));
+  await assertSucceeds(ivy.doc('support_threads/ivy').update({ unreadForUser: false }));
+});
+
+test('ATLAS-01: Nobody CAN read or write atlas memories directly: not the author, not another member, not an admin (the server decides who sees what)', async () => {
+  await seedAdmin();
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc('atlasMemories/m1').set({ ownerId: 'ivy', title: 'Pier', visibility: 'private', lat: 14.6, lng: 120.98, createdAt: new Date() });
+  });
+  const ivy = testEnv.authenticatedContext('ivy').firestore();
+  const eve = testEnv.authenticatedContext('eve').firestore();
+  for (const db of [ivy, eve, adminDb()]) {
+    await assertFails(db.doc('atlasMemories/m1').get());
+    await assertFails(db.collection('atlasMemories').get());
+    await assertFails(db.doc('atlasMemories/m1').update({ visibility: 'public' }));
+    await assertFails(db.doc('atlasMemories/m1').delete());
+    await assertFails(db.doc('atlasMemories/m2').set({ ownerId: 'ivy', title: 'x', visibility: 'public', lat: 1, lng: 2 }));
+  }
+  await assertFails(testEnv.unauthenticatedContext().firestore().doc('atlasMemories/m1').get());
+  // Who viewed and who reacted (views/{uid}, reactions/{uid}) is server-only as well: no client can read it, forge a view or a reaction, or
+  // change a total, because the rules match only the memory document itself.
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc('atlasMemories/m1/reactions/eve').set({ kind: 'hug', at: new Date() });
+    await ctx.firestore().doc('atlasMemories/m1/views/eve').set({ at: new Date() });
+  });
+  for (const db of [ivy, eve, adminDb()]) {
+    await assertFails(db.doc('atlasMemories/m1/reactions/eve').get());
+    await assertFails(db.collection('atlasMemories/m1/reactions').get());
+    await assertFails(db.doc('atlasMemories/m1/reactions/eve').set({ kind: 'heart', at: new Date() }));
+    await assertFails(db.doc('atlasMemories/m1/reactions/ivy').set({ kind: 'heart', at: new Date() }));
+    await assertFails(db.doc('atlasMemories/m1/reactions/eve').delete());
+    await assertFails(db.doc('atlasMemories/m1/views/eve').get());
+    await assertFails(db.doc('atlasMemories/m1/views/ivy').set({ at: new Date() }));
+    await assertFails(db.collection('atlasMemories/m1/views').get());
+  }
+  // The moderation audit trail keeps the real owner id, so it is server-only too.
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc('atlasModerationLog/e1').set({ action: 'delete', memoryId: 'm1', ownerId: 'ivy', adminId: 'cha', at: new Date() });
+  });
+  for (const db of [ivy, eve, adminDb()]) {
+    await assertFails(db.doc('atlasModerationLog/e1').get());
+    await assertFails(db.collection('atlasModerationLog').get());
+    await assertFails(db.doc('atlasModerationLog/e2').set({ action: 'delete', ownerId: 'ivy' }));
+  }
 });
 
 test('S-04: Only admins CAN post verified team messages in the Public Room', async () => {
@@ -1231,6 +1925,31 @@ test('A-02: Birthday CANNOT be set to an underage date, and others CANNOT read i
   await assertFails(alice.doc('users/newbie/private/settings').set({ ...base, birthDate: new Date() }));
   await assertSucceeds(testEnv.authenticatedContext('newbie').firestore().doc('users/newbie/private/settings').set({ ...base, birthDate: new Date(Date.now() - 25 * 365 * 86400000) }));
   await assertFails(testEnv.authenticatedContext('bob').firestore().doc('users/newbie/private/settings').get());
+});
+
+test('A-02b: a private record with no creation stamp can still be saved by its owner, but createdAt can only ever be set to "now" and never changed', async () => {
+  const adult = new Date(Date.now() - 30 * 365 * 86400000);
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc('users/legacy/private/settings').set({ birthDate: adult });
+    await ctx.firestore().doc('users/stamped/private/settings').set({ birthDate: adult, createdAt: new Date('2024-01-01T00:00:00Z'), updatedAt: new Date() });
+  });
+  const now = () => firebase.firestore.FieldValue.serverTimestamp();
+  const legacy = testEnv.authenticatedContext('legacy').firestore().doc('users/legacy/private/settings');
+  // The birthday-less-stamp record: an ordinary save (no createdAt in it) is accepted, as is receiving the stamp once, set to "now".
+  await assertSucceeds(legacy.set({ exactLocation: 'Manila', blockedPartnerIds: [], updatedAt: now() }, { merge: true }));
+  await assertSucceeds(legacy.set({ createdAt: now(), updatedAt: now() }, { merge: true }));
+  // Once stamped it is fixed like any other.
+  await assertFails(legacy.set({ createdAt: new Date('2001-01-01T00:00:00Z'), updatedAt: now() }, { merge: true }));
+  // A stamp can never be back-dated or forged, on a record that has none or one.
+  await testEnv.withSecurityRulesDisabled(async (ctx) => { await ctx.firestore().doc('users/legacy2/private/settings').set({ birthDate: adult }); });
+  await assertFails(testEnv.authenticatedContext('legacy2').firestore().doc('users/legacy2/private/settings').set({ createdAt: new Date('2001-01-01T00:00:00Z'), updatedAt: now() }, { merge: true }));
+  const stamped = testEnv.authenticatedContext('stamped').firestore().doc('users/stamped/private/settings');
+  await assertFails(stamped.set({ createdAt: now(), updatedAt: now() }, { merge: true }));
+  await assertSucceeds(stamped.set({ exactLocation: 'Cebu', updatedAt: now() }, { merge: true }));
+  // Nobody else can touch it, and the birthday still cannot be changed by a client.
+  await assertFails(testEnv.authenticatedContext('bob').firestore().doc('users/legacy/private/settings').set({ updatedAt: now() }, { merge: true }));
+  await assertFails(testEnv.unauthenticatedContext().firestore().doc('users/legacy/private/settings').set({ updatedAt: now() }, { merge: true }));
+  await assertFails(legacy.set({ birthDate: new Date(Date.now() - 40 * 365 * 86400000), updatedAt: now() }, { merge: true }));
 });
 
 test('A-03: Incomplete public profiles are hidden from other members but not from their owner', async () => {
@@ -1497,17 +2216,37 @@ test('P-03: Birthday is set once; a client CANNOT change it afterwards, and cann
   await assertSucceeds(ref('zed').update({ exactLocation: 'Manila', updatedAt: new Date() }));
 });
 
+test('P-03b: The birthday can be saved on its own (saveBirthDateOnly), with no profile: a new record, or added to an existing one', async () => {
+  const ref = (uid: string) => testEnv.authenticatedContext(uid).firestore().doc(`users/${uid}/private/settings`);
+  const stamp = () => firebase.firestore.FieldValue.serverTimestamp();
+  const adult = new Date(Date.now() - 30 * 365 * 86400000);
+  // A brand-new account with nothing in the cloud: exactly what the app writes.
+  await assertSucceeds(ref('solo').set({ birthDate: adult, blockedPartnerIds: [], createdAt: stamp(), updatedAt: stamp() }));
+  assert.equal((await ref('solo').get()).data()?.birthDate.toMillis(), adult.getTime());
+  await assertFails(ref('solokid').set({ birthDate: new Date(Date.now() - 15 * 365 * 86400000), blockedPartnerIds: [], createdAt: stamp(), updatedAt: stamp() }));
+  // A record that exists without a birthday gets one by merge; other fields stay as they were.
+  await testEnv.withSecurityRulesDisabled((ctx) => ctx.firestore().doc('users/half/private/settings').set({ exactLocation: 'Cebu', blockedPartnerIds: ['x'], createdAt: new Date(), updatedAt: new Date() }));
+  await assertSucceeds(ref('half').set({ birthDate: adult, updatedAt: stamp() }, { merge: true }));
+  const half = (await ref('half').get()).data();
+  assert.equal(half?.exactLocation, 'Cebu');
+  assert.deepEqual(half?.blockedPartnerIds, ['x']);
+  // Nobody else can do this for the member.
+  await assertFails(testEnv.authenticatedContext('bob').firestore().doc('users/other/private/settings').set({ birthDate: adult, blockedPartnerIds: [], createdAt: stamp(), updatedAt: stamp() }));
+});
+
 test('P-04: Private birthdays, age ranges, corrections, audit entries and rate limits are unreadable and unwritable from clients', async () => {
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
     const db = ctx.firestore();
     await db.doc('matchPrefs/alice').set({ ageMin: 20, ageMax: 30 });
     await db.doc('birthdayCorrections/alice').set({ uid: 'alice', status: 'pending' });
     await db.doc('ageAudit/a1').set({ action: 'x' });
+    await db.doc('ageAttempts/alice').set({ uid: 'alice', attemptedBirthDate: '2012-01-01' });
+    await db.doc('ageRecords/alice').set({ originalBirthDate: '1990-01-01', correctionCount: 1 });
     await db.doc('apiRateLimits/alice_x').set({ start: 1, count: 1 });
   });
   for (const uid of ['alice', 'bob']) {
     const db = testEnv.authenticatedContext(uid).firestore();
-    for (const path of ['matchPrefs/alice', 'birthdayCorrections/alice', 'ageAudit/a1', 'apiRateLimits/alice_x']) {
+    for (const path of ['matchPrefs/alice', 'birthdayCorrections/alice', 'ageAudit/a1', 'ageAttempts/alice', 'ageRecords/alice', 'apiRateLimits/alice_x']) {
       await assertFails(db.doc(path).get());
       await assertFails(db.doc(path).set({ status: 'approved', ageMin: 18, ageMax: 99 }));
     }
@@ -2276,21 +3015,161 @@ test('PL-02: a deleted post reads as "does not exist", not as an error, and cann
 
 test('PL-03: engaging with the opened post changes the original and creates no copy and no duplicate record', async () => {
   await seedCommunityPost('orig2', 'alice');
-  await assertSucceeds(likeAs('bob', 'orig2', 1));
-  await assertFails(likeAs('bob', 'orig2', 1));
   await seedStamp('bob', 'communityReply', 10);
   await assertSucceeds(replyAs('bob', 'orig2'));
   const posts = await assertSucceeds(testEnv.authenticatedContext('carol').firestore().collection('community_posts').get()) as any;
   assert.deepEqual(posts.docs.map((d: any) => d.id), ['orig2'], 'still exactly one post');
   const original = (await testEnv.authenticatedContext('carol').firestore().doc('community_posts/orig2').get()).data() as any;
-  assert.equal(original.likes, 1);
   assert.equal(original.replyCount, 1);
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
-    const likes = await ctx.firestore().collection('community_posts/orig2/likes').get();
     const replies = await ctx.firestore().collection('community_posts/orig2/replies').get();
-    assert.equal(likes.size, 1, 'one like record');
     assert.equal(replies.size, 1, 'one reply record');
   });
+});
+
+// ------------------------------------------------------------------
+// Stardust: reactions and counters are written only by /api/stardust (Admin SDK); rules keep every client out
+// ------------------------------------------------------------------
+const SD_KINDS = [
+  { label: 'community', seed: (author: string) => seedCommunityPost('p1', author), post: (author: string) => 'community_posts/p1' },
+  { label: 'lookingFor', seed: (author: string) => seedLfPost(author, 'friendship'), post: (author: string) => `looking_for_posts/${lfId(author)}` },
+];
+
+for (const kind of SD_KINDS) {
+  test(`SD-01 (${kind.label}): no client can create, change or delete a Stardust reaction, even their own`, async () => {
+    await kind.seed('alice');
+    const path = kind.post('alice');
+    const bob = testEnv.authenticatedContext('bob').firestore();
+    await assertFails(bob.doc(`${path}/stardust/bob`).set({ uid: 'bob', postType: kind.label, createdAt: now() }));
+    await assertFails(bob.doc(`${path}/stardust/alice`).set({ uid: 'alice', postType: kind.label, createdAt: now() }));
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await ctx.firestore().doc(`${path}/stardust/bob`).set({ uid: 'bob', postType: kind.label, createdAt: new Date() });
+    });
+    await assertFails(bob.doc(`${path}/stardust/bob`).update({ postType: 'other' }));
+    await assertFails(bob.doc(`${path}/stardust/bob`).delete());
+  });
+
+  test(`SD-02 (${kind.label}): a reaction is private to the member who gave it`, async () => {
+    await kind.seed('alice');
+    const path = kind.post('alice');
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await ctx.firestore().doc(`${path}/stardust/bob`).set({ uid: 'bob', postType: kind.label, createdAt: new Date() });
+    });
+    await assertSucceeds(testEnv.authenticatedContext('bob').firestore().doc(`${path}/stardust/bob`).get());
+    await assertFails(testEnv.authenticatedContext('alice').firestore().doc(`${path}/stardust/bob`).get());
+    await assertFails(testEnv.authenticatedContext('eve').firestore().collection(`${path}/stardust`).get());
+    await assertFails(testEnv.unauthenticatedContext().firestore().doc(`${path}/stardust/bob`).get());
+  });
+
+  test(`SD-03 (${kind.label}): nobody can write stardustCount, by itself or alongside another change`, async () => {
+    await kind.seed('alice');
+    const path = kind.post('alice');
+    const fv = firebase.firestore.FieldValue;
+    for (const uid of ['alice', 'bob']) {
+      const fs = testEnv.authenticatedContext(uid).firestore();
+      await assertFails(fs.doc(path).update({ stardustCount: 500 }));
+      await assertFails(fs.doc(path).update({ stardustCount: fv.increment(1) }));
+    }
+    if (kind.label === 'community') {
+      const bob = testEnv.authenticatedContext('bob').firestore();
+      const batch = bob.batch();
+      batch.update(bob.doc(path), { replyCount: fv.increment(1), stardustCount: 9 });
+      batch.set(bob.doc('rate_limits/bob'), { communityReply: now() }, { merge: true });
+      await assertFails(batch.commit());
+    }
+  });
+}
+
+test('SD-04: a new post cannot be created with a Stardust count, in either section', async () => {
+  await assertFails(stampedAdd('alice', 'community_posts', communityPost('alice', { stardustCount: 50 }), 'communityPost'));
+  await assertFails(lfCreate('alice', lfPost('alice', { stardustCount: 50 })));
+  await assertSucceeds(lfCreate('alice', lfPost('alice')));
+});
+
+test('SD-05: a Looking For author can still edit a post that carries Stardust, but cannot change the count', async () => {
+  await seedLfPost('alice', 'friendship', { age: 30, flair: 'Masc × Femme', stardustCount: 7 });
+  const path = `looking_for_posts/${lfId('alice')}`;
+  const alice = testEnv.authenticatedContext('alice').firestore();
+  await assertSucceeds(alice.doc(path).update({ title: 'A new title', updatedAt: now() }));
+  await assertSucceeds(alice.doc(path).update({ requestsPaused: true, updatedAt: now() }));
+  await assertFails(alice.doc(path).update({ title: 'Again', stardustCount: 99, updatedAt: now() }));
+  await assertFails(alice.doc(path).update({ stardustCount: 8, updatedAt: now() }));
+  const after = (await testEnv.authenticatedContext('bob').firestore().doc(path).get()).data() as any;
+  assert.equal(after.stardustCount, 7);
+});
+
+test('SD-05b: a Looking For author cannot remove the count or stamp migration/reaction fields on their own post', async () => {
+  await seedLfPost('alice', 'friendship', { age: 30, flair: 'Masc × Femme', stardustCount: 7 });
+  const path = `looking_for_posts/${lfId('alice')}`;
+  const alice = testEnv.authenticatedContext('alice').firestore();
+  await assertFails(alice.doc(path).update({ stardustCount: firebase.firestore.FieldValue.delete(), updatedAt: now() }));
+  await assertFails(alice.doc(path).update({ stardustMigratedAt: now(), updatedAt: now() }));
+  await assertFails(alice.doc(path).update({ stardustCount: firebase.firestore.FieldValue.increment(1), updatedAt: now() }));
+  const bob = testEnv.authenticatedContext('bob').firestore();
+  await assertFails(bob.doc(path).update({ stardustCount: 8 }));
+  await assertFails(bob.doc(path).delete());
+  const after = (await bob.doc(path).get()).data() as any;
+  assert.equal(after.stardustCount, 7);
+  assert.equal(after.stardustMigratedAt, undefined);
+});
+
+test('SD-05c: nobody can stamp a Community post as migrated or change it beyond the reply counter', async () => {
+  await seedCommunityPost('p1', 'alice');
+  for (const uid of ['alice', 'bob']) {
+    const fs = testEnv.authenticatedContext(uid).firestore();
+    await assertFails(fs.doc('community_posts/p1').update({ stardustMigratedAt: now() }));
+    await assertFails(fs.doc('community_posts/p1').update({ stardustCount: firebase.firestore.FieldValue.delete() }));
+  }
+});
+
+test('SD-05d: the reconcile cursor is closed to every client', async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc('stardust_meta/reconcile').set({ phase: 0, after: null, cycle: 1 });
+  });
+  for (const uid of ['alice', 'bob']) {
+    const fs = testEnv.authenticatedContext(uid).firestore();
+    await assertFails(fs.doc('stardust_meta/reconcile').get());
+    await assertFails(fs.doc('stardust_meta/reconcile').set({ phase: 2, after: 'x', cycle: 99 }));
+    await assertFails(fs.doc('stardust_meta/reconcile').delete());
+  }
+  await assertFails(testEnv.unauthenticatedContext().firestore().doc('stardust_meta/reconcile').get());
+});
+
+test('SD-06: profile totals can be read by signed-in members only and written by nobody', async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc('stardust_totals/alice').set({ total: 12, updatedAt: new Date() });
+  });
+  await assertSucceeds(testEnv.authenticatedContext('bob').firestore().doc('stardust_totals/alice').get());
+  await assertFails(testEnv.unauthenticatedContext().firestore().doc('stardust_totals/alice').get());
+  for (const uid of ['alice', 'bob']) {
+    const fs = testEnv.authenticatedContext(uid).firestore();
+    await assertFails(fs.doc('stardust_totals/alice').set({ total: 9999 }));
+    await assertFails(fs.doc('stardust_totals/alice').update({ total: 9999 }));
+    await assertFails(fs.doc('stardust_totals/alice').delete());
+    await assertFails(fs.doc(`stardust_totals/${uid}`).set({ total: 1 }));
+  }
+});
+
+test('SD-07: an admin can clear reactions only once the post is gone', async () => {
+  await seedCommunityPost('p1', 'alice');
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc('community_posts/p1/stardust/bob').set({ uid: 'bob', postType: 'community', createdAt: new Date() });
+  });
+  await seedAdmin();
+  await assertFails(adminDb().doc('community_posts/p1/stardust/bob').delete());
+  await testEnv.withSecurityRulesDisabled(async (ctx) => { await ctx.firestore().doc('community_posts/p1').delete(); });
+  await assertFails(testEnv.authenticatedContext('eve').firestore().doc('community_posts/p1/stardust/bob').delete());
+  await assertSucceeds(adminDb().doc('community_posts/p1/stardust/bob').delete());
+});
+
+test('SD-08: legacy likes stay readable history: nobody can add or remove one', async () => {
+  await seedCommunityPost('p1', 'alice', { likes: 1 });
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc('community_posts/p1/likes/bob').set({ createdAt: new Date() });
+  });
+  await assertSucceeds(testEnv.authenticatedContext('bob').firestore().doc('community_posts/p1/likes/bob').get());
+  await assertFails(testEnv.authenticatedContext('carol').firestore().doc('community_posts/p1/likes/carol').set({ createdAt: now() }));
+  await assertFails(testEnv.authenticatedContext('bob').firestore().doc('community_posts/p1/likes/bob').delete());
 });
 
 // ------------------------------------------------------------------
@@ -2362,7 +3241,7 @@ test('BAN-02: Moderator notes and the audit log are readable by admins only and 
   }
 });
 
-test('BAN-03: A banned member CANNOT create an Echo, post, reply, react, like or flag, but everyone else still can', async () => {
+test('BAN-03: A banned member CANNOT create an Echo, reply to an Echo, post, reply, react or flag, but everyone else still can', async () => {
   await seedSuspension('bob');
   await seedUnsaid('e1', 'alice');
   await seedCommunityPost('c1', 'alice');
@@ -2371,6 +3250,8 @@ test('BAN-03: A banned member CANNOT create an Echo, post, reply, react, like or
   await assertFails(stampedAdd('bob', 'community_posts', communityPost('bob'), 'communityPost'));
   await assertFails(replyAs('bob', 'c1'));
   await assertFails(likeAs('bob', 'c1', 1));
+  await seedEcho('adv1', 'alice', 'advice');
+  await assertFails(replyAsFull('bob', 'adv1', 'reply-bob-00001'));
   await assertFails(stampedAdd('bob', 'public_room_messages', roomMessage('bob'), 'publicRoom'));
   const bobFs = testEnv.authenticatedContext('bob').firestore();
   const flag = bobFs.batch();
@@ -2384,7 +3265,7 @@ test('BAN-03: A banned member CANNOT create an Echo, post, reply, react, like or
   await assertSucceeds(postUnsaidAs('carol', 'ok1'));
   await assertSucceeds(reactAs('carol', 'e1', 'hugs'));
   await assertSucceeds(replyAs('carol', 'c1'));
-  await assertSucceeds(likeAs('carol', 'c1', 1));
+  await assertSucceeds(replyAsFull('carol', 'adv1', 'reply-carol-0001'));
 });
 
 test('BAN-04: A ban applies at once to an already-signed-in member, and lifting it restores participation', async () => {
@@ -2414,4 +3295,203 @@ test('BAN-06: Echo ownership stays private: not even an admin can read unsaid_ow
   await assertFails(testEnv.authenticatedContext('bob').firestore().doc('unsaid_owners/e1').get());
   const snap = await assertSucceeds(testEnv.authenticatedContext('bob').firestore().doc('unsaid/e1').get());
   assert.equal('authorId' in (snap.data() ?? {}), false);
+});
+
+test('GIF-01: no client can create, change, read or delete a GIF message; only the Signals API can', async () => {
+  const gif = { id: 'abc123XYZ', url: 'https://media.giphy.com/media/abc123XYZ/giphy.gif', previewUrl: 'https://media.giphy.com/media/abc123XYZ/200w.gif', width: 400, height: 300 };
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc('signalsPairs/p1').set({ participants: ['alice', 'bob'], status: 'active' });
+    await ctx.firestore().doc('signalsPairs/p1/messages/g1').set({ senderId: 'alice', kind: 'gif', text: 'GIF', gif });
+  });
+  for (const who of ['alice', 'bob', 'carol']) {
+    const fs = testEnv.authenticatedContext(who).firestore();
+    await assertFails(fs.doc('signalsPairs/p1/messages/g2').set({ senderId: who, kind: 'gif', text: 'GIF', gif: { ...gif, url: 'https://evil.example/x.gif' } }));
+    await assertFails(fs.doc('signalsPairs/p1/messages/g2').set({ senderId: who, kind: 'gif', text: 'GIF', gif }));
+    await assertFails(fs.doc('signalsPairs/p1/messages/g1').update({ gif: { ...gif, url: 'https://evil.example/x.gif' } }));
+    await assertFails(fs.doc('signalsPairs/p1/messages/g1').delete());
+    await assertFails(fs.doc('signalsPairs/p1/messages/g1').get());
+  }
+  await assertFails(testEnv.unauthenticatedContext().firestore().doc('signalsPairs/p1/messages/g1').get());
+});
+
+test('TTL-01: no client can read, write or list the Two Truths and a Lie answers, and the card holds none', async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc('signalsPairs/p1').set({ participants: ['alice', 'bob'], status: 'active' });
+    await ctx.firestore().doc('signalsPairs/p1/messages/t1').set({ senderId: 'alice', kind: 'game', text: 'x', game: { statements: ['a', 'b', 'c'], status: 'open' } });
+    await ctx.firestore().doc('signalsPairs/p1/gameSecrets/t1').set({ senderId: 'alice', lie: 1 });
+  });
+  for (const who of ['alice', 'bob', 'carol']) {
+    const fs = testEnv.authenticatedContext(who).firestore();
+    await assertFails(fs.doc('signalsPairs/p1/gameSecrets/t1').get());
+    await assertFails(fs.collection('signalsPairs/p1/gameSecrets').get());
+    await assertFails(fs.collectionGroup('gameSecrets').get());
+    await assertFails(fs.doc('signalsPairs/p1/gameSecrets/t1').set({ senderId: who, lie: 0 }));
+    await assertFails(fs.doc('signalsPairs/p1/gameSecrets/t1').update({ lie: 0 }));
+    await assertFails(fs.doc('signalsPairs/p1/gameSecrets/t1').delete());
+    await assertFails(fs.doc('signalsPairs/p1/messages/t1').get());
+    await assertFails(fs.doc('signalsPairs/p1/messages/t1').update({ game: { statements: ['a', 'b', 'c'], status: 'complete', guess: 1, lie: 1 } }));
+    await assertFails(fs.doc('signalsPairs/p1/messages/t2').set({ senderId: who, kind: 'game', game: { statements: ['a', 'b', 'c'], status: 'open' } }));
+  }
+  await assertFails(testEnv.unauthenticatedContext().firestore().doc('signalsPairs/p1/gameSecrets/t1').get());
+});
+
+test('EC-12: a Random Thought posted BEFORE replies were turned on (no counter, plain owner record) can still be replied to, and its author notified', async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    // Exactly what the app wrote for a Random Thought when it was reactions only.
+    await ctx.firestore().doc('unsaid/old-thought').set({ kind: 'thoughts', text: 'an older thought', createdAt: new Date(), hugs: 0, same: 0, flags: 0 });
+    await ctx.firestore().doc('unsaid_owners/old-thought').set({ authorId: 'alice' });
+  });
+  await assertSucceeds(replyAsFull('bob', 'old-thought', 'reply-old-thought-0001', 'I think about this too'));
+  const reader = testEnv.authenticatedContext('erin').firestore();
+  assert.equal((await assertSucceeds(reader.doc('unsaid/old-thought').get())).data()!.replyCount, 1, 'the counter starts from zero');
+  // It stays anonymous: the reply is only text and a time, and nobody but its writer can read who wrote it.
+  const replies = await assertSucceeds(reader.collection('unsaid/old-thought/replies').get());
+  assert.deepEqual(Object.keys(replies.docs[0].data()).sort(), ['createdAt', 'text']);
+  await assertFails(testEnv.authenticatedContext('alice').firestore().doc('unsaid_reply_owners/reply-old-thought-0001').get());
+  await assertFails(testEnv.authenticatedContext('carol').firestore().doc('unsaid_reply_owners/reply-old-thought-0001').get());
+  // The author can be told about it, on the real data.
+  await assertSucceeds(replyNote('alice', 'old-thought', 'reply-old-thought-0001', 'thoughts'));
+  // Replying is still held to the same limits: adults with a profile, 5 seconds apart, not suspended, 1 to 300 characters.
+  await assertFails(replyAsFull('bob', 'old-thought', 'reply-old-thought-0002', 'too soon after the last one'));
+  await seedStamp('bob', 'unsaidReply', 10);
+  await assertFails(replyAsFull('bob', 'old-thought', 'reply-old-thought-0003', 'x'.repeat(301)));
+  await assertSucceeds(replyAsFull('bob', 'old-thought', 'reply-old-thought-0004', 'Another one'));
+  // Reactions still work on it alongside replies.
+  await assertSucceeds(reactAs('erin', 'old-thought', 'hugs'));
+});
+
+test('EC-13: turning replies on for Random Thoughts opens nothing else: the other three reaction-only categories still refuse them', async () => {
+  for (const [i, kind] of ['confession', 'vent', 'unsent'].entries()) {
+    await seedEcho(`still-${kind}`, 'alice', kind);
+    await assertFails(replyAsFull(['bob', 'carol', 'dana'][i], `still-${kind}`, `reply-still-${kind}`));
+  }
+});
+
+// ------------------------------------------------------------------
+// Current Vibe: a server-only record, so privacy and expiry cannot be bypassed from a client
+// ------------------------------------------------------------------
+test('CV-01: no client can read, list, write, extend or delete a Current Vibe, whatever the setting or expiry', async () => {
+  const future = new Date(Date.now() + 3_600_000);
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc('currentVibes/alice').set({ moodId: 'happy', emoji: '😊', label: 'Happy', message: 'hi', visibility: 'nobody', createdAt: new Date(), updatedAt: new Date(), expiresAt: future });
+    await ctx.firestore().doc('currentVibes/bob').set({ moodId: 'sad', emoji: '😔', label: 'Sad', message: '', visibility: 'everyone', createdAt: new Date(), updatedAt: new Date(), expiresAt: future });
+  });
+  for (const who of ['alice', 'bob', 'carol']) {
+    const fs = testEnv.authenticatedContext(who).firestore();
+    // Not even the owner reads their own directly: the API is the only door (it applies the visibility and expiry rules).
+    await assertFails(fs.doc('currentVibes/alice').get());
+    await assertFails(fs.doc('currentVibes/bob').get());
+    await assertFails(fs.collection('currentVibes').get());
+    await assertFails(fs.collection('currentVibes').where('visibility', '==', 'everyone').get());
+    await assertFails(fs.collectionGroup('currentVibes').get());
+    // Nobody creates, changes, extends or removes one, their own or another's.
+    await assertFails(fs.doc(`currentVibes/${who}`).set({ moodId: 'happy', emoji: '😊', label: 'Happy', message: '', visibility: 'everyone', createdAt: now(), updatedAt: now(), expiresAt: new Date(Date.now() + 99 * 24 * 3_600_000) }));
+    await assertFails(fs.doc('currentVibes/alice').update({ expiresAt: new Date(Date.now() + 99 * 24 * 3_600_000) }));
+    await assertFails(fs.doc('currentVibes/alice').update({ visibility: 'everyone' }));
+    await assertFails(fs.doc('currentVibes/bob').delete());
+  }
+  await assertFails(testEnv.unauthenticatedContext().firestore().doc('currentVibes/bob').get());
+  await assertFails(testEnv.unauthenticatedContext().firestore().doc('currentVibes/bob').set({ moodId: 'happy' }));
+  // The public profile, which other members CAN read, never carries a status or its setting.
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc('users/alice/public/profile').set({ displayName: 'A', pronouns: 'she', intention: 'x', region: 'y', topics: [], profileComplete: true, updatedAt: new Date() });
+  });
+  const profile = await assertSucceeds(testEnv.authenticatedContext('carol').firestore().doc('users/alice/public/profile').get());
+  for (const key of ['currentVibe', 'vibe', 'moodId', 'visibility', 'expiresAt']) assert.ok(!(key in profile.data()!), `${key} is not on the public profile`);
+  // A member cannot put one on their own public profile either (the field list is closed).
+  await assertFails(testEnv.authenticatedContext('alice').firestore().doc('users/alice/public/profile').set({ displayName: 'A', pronouns: 'she', intention: 'x', region: 'y', topics: [], profileComplete: true, updatedAt: now(), currentVibe: { moodId: 'happy', expiresAt: future } }));
+});
+
+// ------------------------------------------------------------------
+// Profile backgrounds: a small map on the public profile (an animated preset or the id of the member's own picture)
+// ------------------------------------------------------------------
+const BG_PRESETS = ['nebula-dreams', 'midnight-universe', 'stardust-bloom', 'aurora-galaxy', 'celestial-ocean', 'solar-eclipse', 'cosmic-dust', 'moonlight'];
+const bgPreset = (over: Record<string, unknown> = {}) => ({ kind: 'preset', preset: 'aurora-galaxy', x: 40, y: 60, dim: 25, animate: true, ...over });
+const bgImage = (over: Record<string, unknown> = {}) => ({ kind: 'image', image: 'a1b2c3d4e5f60718', x: 50, y: 50, dim: 40, animate: true, ...over });
+
+test('BG-01: members CAN save any of the eight presets, or their own picture id, with a position, a darkness and the animation switch; and remove it again', async () => {
+  await reserveFor('alice', 'Willow');
+  const alice = testEnv.authenticatedContext('alice').firestore();
+  for (const preset of BG_PRESETS) await assertSucceeds(alice.doc('users/alice/public/profile').set(profile({ background: bgPreset({ preset }) })));
+  await assertSucceeds(alice.doc('users/alice/public/profile').set(profile({ background: bgPreset({ x: 0, y: 100, dim: 0, animate: false }) })));
+  await assertSucceeds(alice.doc('users/alice/public/profile').set(profile({ background: bgPreset({ dim: 80 }) })));
+  await assertSucceeds(alice.doc('users/alice/public/profile').set(profile({ background: bgImage() })));
+  await assertSucceeds(alice.doc('users/alice/public/profile').set(profile()));
+  await assertSucceeds(alice.doc('users/alice/public/profile').set(profile({ background: bgPreset() })));
+  await assertSucceeds(alice.doc('users/alice/public/profile').set(profile({ background: firebase.firestore.FieldValue.delete() }), { merge: true }));
+});
+
+test('BG-02: anything that is not exactly a valid preset or image setting is REFUSED', async () => {
+  await reserveFor('alice', 'Willow');
+  const alice = testEnv.authenticatedContext('alice').firestore();
+  const write = (background: unknown) => alice.doc('users/alice/public/profile').set(profile({ background }));
+  const { image: _drop, ...withoutImage } = bgImage();
+  const { preset: _p, ...withoutPreset } = bgPreset();
+  const { animate: _a, ...withoutAnimate } = bgPreset();
+  const { kind: _k, ...withoutKind } = bgPreset();
+  for (const bad of [
+    bgPreset({ preset: 'not-a-preset' }), bgPreset({ preset: 'Aurora-Galaxy' }), bgPreset({ preset: '' }), bgPreset({ preset: 7 }),
+    bgPreset({ image: 'a1b2c3d4e5f60718' }), withoutPreset, bgImage({ preset: 'moonlight' }), withoutImage,
+    bgImage({ image: 'A1B2C3D4E5F60718' }), bgImage({ image: 'a1b2c3d4e5f6071' }), bgImage({ image: 'a1b2c3d4e5f607189' }), bgImage({ image: 'g1b2c3d4e5f60718' }), bgImage({ image: '../../etc/passwd' }), bgImage({ image: 12 }),
+    bgPreset({ x: -1 }), bgPreset({ x: 101 }), bgPreset({ y: -1 }), bgPreset({ y: 101 }), bgPreset({ dim: -1 }), bgPreset({ dim: 81 }), bgPreset({ x: 50.5 }), bgPreset({ dim: '20' }), bgPreset({ y: null }),
+    bgPreset({ animate: 'yes' }), bgPreset({ animate: 1 }), withoutAnimate,
+    bgPreset({ video: 'https://evil.example/x.webm' }), bgPreset({ url: 'https://evil.example/x.png' }), bgPreset({ kind: 'video' }), bgPreset({ kind: 'both' }), withoutKind,
+    'aurora-galaxy', 7, true, ['aurora-galaxy'], {}, null,
+  ]) {
+    await assertFails(write(bad));
+  }
+});
+
+test('BG-03: nobody can change another member\'s background, and nobody signed out can change one', async () => {
+  await reserveFor('alice', 'Willow');
+  await testEnv.withSecurityRulesDisabled(async (ctx) => { await ctx.firestore().doc('users/alice/public/profile').set(profile({ background: bgPreset() })); });
+  const bob = testEnv.authenticatedContext('bob').firestore();
+  await assertFails(bob.doc('users/alice/public/profile').set(profile({ background: bgPreset({ preset: 'moonlight' }) })));
+  await assertFails(bob.doc('users/alice/public/profile').update({ background: bgPreset({ preset: 'moonlight' }) }));
+  await assertFails(bob.doc('users/alice/public/profile').update({ background: firebase.firestore.FieldValue.delete() }));
+  await assertFails(testEnv.unauthenticatedContext().firestore().doc('users/alice/public/profile').update({ background: bgPreset({ preset: 'moonlight' }) }));
+});
+
+test('BG-04: the background is deliberately public: any signed-in member can read it on a finished profile, but no media is ever in Firestore', async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => { await ctx.firestore().doc('users/alice/public/profile').set(profile({ profileComplete: true, background: bgImage() })); });
+  const seen = await assertSucceeds(testEnv.authenticatedContext('carol').firestore().doc('users/alice/public/profile').get());
+  assert.deepEqual(seen.data()!.background, bgImage());
+  assert.ok(Object.keys(seen.data()!.background).every((k) => ['kind', 'preset', 'image', 'x', 'y', 'dim', 'animate'].includes(k)), 'only the small setting, never a URL or bytes');
+  await assertFails(testEnv.unauthenticatedContext().firestore().doc('users/alice/public/profile').get());
+});
+
+test('BG-05: the record of uploaded pictures is server-only: nobody can read, list or change it', async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => { await ctx.firestore().doc('profileBackgroundImages/alice').set({ ids: ['a1b2c3d4e5f60718'] }); });
+  for (const who of ['alice', 'bob']) {
+    const fs = testEnv.authenticatedContext(who).firestore();
+    await assertFails(fs.doc('profileBackgroundImages/alice').get());
+    await assertFails(fs.collection('profileBackgroundImages').get());
+    await assertFails(fs.doc('profileBackgroundImages/alice').set({ ids: [] }));
+    await assertFails(fs.doc('profileBackgroundImages/alice').delete());
+  }
+  await assertFails(testEnv.unauthenticatedContext().firestore().doc('profileBackgroundImages/alice').get());
+});
+
+test('BG-06: the rules list the same eight presets as the app', async () => {
+  const rules = fs.readFileSync('./firestore.rules', 'utf8');
+  const listed = [...(rules.match(/function backgroundPresetIds\(\) \{\s*return \[([^\]]+)\]/)?.[1].matchAll(/'([a-z-]+)'/g) ?? [])].map((m) => m[1]);
+  assert.deepEqual(listed, BG_PRESETS);
+  const app = fs.readFileSync('./src/utils/profileBackground.ts', 'utf8');
+  assert.deepEqual([...app.matchAll(/\{ id: '([a-z-]+)', name:/g)].map((m) => m[1]), BG_PRESETS);
+});
+
+test('S-IMG: a browser can NEVER write a picture into a support message (pictures are written only by the server), but members and admins can still read them', async () => {
+  await seedAdmin();
+  const ivy = testEnv.authenticatedContext('ivy').firestore();
+  const withImage = (from: 'user' | 'team', fs: ReturnType<typeof adminDb>, uid = 'ivy') =>
+    fs.collection(`support_threads/${uid}/messages`).doc().set({ from, text: '📷 Photo', image: { type: 'image/png', width: 8, height: 8 }, timestamp: now() });
+  await assertFails(withImage('user', ivy));
+  await assertFails(withImage('team', adminDb()));
+  // A server-written picture message (Admin SDK) is readable by that member and by admins, and by nobody else.
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc('support_threads/ivy/messages/pic-1').set({ from: 'user', text: '📷 Photo', image: { type: 'image/png', width: 8, height: 8 }, timestamp: new Date() });
+  });
+  await assertSucceeds(ivy.doc('support_threads/ivy/messages/pic-1').get());
+  await assertSucceeds(adminDb().doc('support_threads/ivy/messages/pic-1').get());
+  await assertFails(testEnv.authenticatedContext('eve').firestore().doc('support_threads/ivy/messages/pic-1').get());
 });

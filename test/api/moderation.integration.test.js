@@ -1,4 +1,4 @@
-// Emulator tests for member bans: api/moderation.js and api/_moderation.js.
+// Emulator tests for member bans: POST on api/admin-growth.js (api/_moderation.js).
 // Run with SIGNALS_INTEGRATION_TESTS=true against the Auth + Firestore emulators (never against production).
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -17,7 +17,7 @@ async function clearFirestore() {
 
 async function load() {
   await clearFirestore();
-  const { default: handler } = await import('../../api/moderation.js');
+  const { default: handler } = await import('../../api/admin-growth.js');
   const { getAdminApp } = await import('../../api/_lib.js');
   const { getFirestore } = await import('firebase-admin/firestore');
   const { getAuth } = await import('firebase-admin/auth');
@@ -119,7 +119,9 @@ test('MOD-02: only a real admin can ban, unban, look up or remove: members, sign
   }
   assert.equal((await call(handler, undefined, { action: 'ban', uid: victim.uid, reason: 'x' })).statusCode, 401);
   assert.equal((await call(handler, 'not-a-token', { action: 'ban', uid: victim.uid, reason: 'x' })).statusCode, 401);
-  assert.equal((await call(handler, member.token, {}, 'GET')).statusCode, 405);
+  // The same endpoint also serves admin-only growth numbers on GET: a member is refused there too, and other verbs are not allowed.
+  assert.equal((await call(handler, member.token, {}, 'GET')).statusCode, 403);
+  assert.equal((await call(handler, member.token, {}, 'DELETE')).statusCode, 405);
   // Nothing changed.
   assert.equal((await db.doc(`suspensions/${victim.uid}`).get()).exists, true);
   assert.equal((await db.doc('unsaid/echo-aaaa-1').get()).exists, true);
@@ -328,4 +330,30 @@ test('MOD-12: moderation calls are rate limited per admin', { skip }, async () =
   let last;
   for (let i = 0; i < 61; i++) last = await call(handler, admin.token, { action: 'unban', uid: member.uid });
   assert.equal(last.statusCode, 429);
+});
+
+test('MOD-13: a member banned through the moderation API is refused by the Stardust API, and can give Stardust again once unbanned', { skip }, async () => {
+  const { handler, db } = await load();
+  const { default: stardust } = await import('../../api/stardust.js');
+  const { Timestamp } = await import('firebase-admin/firestore');
+  const admin = await newAdmin(db);
+  const author = await newUser();
+  const member = await newUser();
+  const adult = Timestamp.fromMillis(Date.now() - 30 * 365.25 * 86400000);
+  for (const u of [author, member]) {
+    await db.doc(`users/${u.uid}/private/settings`).set({ birthDate: adult });
+    await db.doc(`users/${u.uid}/public/profile`).set({ displayName: 'M', pronouns: 'she/her', profileComplete: true });
+  }
+  await db.doc('community_posts/communitypost-mod13').set({ authorId: author.uid, authorName: 'W', authorPronouns: 'she/her', title: 't', content: 'c', category: 'general', tags: [], likes: 0, replyCount: 0, timestamp: Timestamp.now() });
+  const give = () => call(stardust, member.token, { action: 'give', postType: 'community', postId: 'communitypost-mod13' });
+  const clearLimit = () => db.doc(`apiRateLimits/${member.uid}_stardust`).delete();
+
+  await call(handler, admin.token, { action: 'ban', uid: member.uid, reason: 'Spam' });
+  const banned = await give();
+  assert.equal(banned.statusCode, 403);
+  assert.equal(JSON.stringify(banned.body).includes('Spam'), false, 'the member is never told the moderator reason');
+
+  await call(handler, admin.token, { action: 'unban', uid: member.uid });
+  await clearLimit();
+  assert.equal((await give()).statusCode, 200);
 });

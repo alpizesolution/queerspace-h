@@ -9,6 +9,8 @@
 import { isAdultMember } from './_adult.js';
 import { rateLimit } from './_lib.js';
 import { createKeyedQueue } from './_requests.js';
+import { vibeOnProfile } from './_vibe.js';
+import { shapeBackground } from './_background.js';
 
 /** How many other members' profiles one member can open per minute. Opening your own is not counted. Well above normal browsing. */
 export const PROFILE_LOOKUPS_PER_MINUTE = 60;
@@ -60,7 +62,22 @@ export function shapeProfile(id, profile) {
     expression,
     // Whether to ask for an age. The age itself never travels here: it comes from the age API, to connected members only.
     showsAge: profile.showAgeOnProfile === true,
+    // The member's chosen background (an animated preset or their own picture), re-validated here; null means the default look.
+    background: shapeBackground(profile.background),
   };
+}
+
+/**
+ * When the member joined, as an ISO date, or null. It comes from creation timestamps that already exist and that clients cannot
+ * change: the public profile's createdAt (stamped once by the rules) and the private account record's createdAt (also fixed by
+ * the rules). The earlier of the two is the truer start, since an older profile may have been stamped when it was first edited.
+ * Never the profile's last-updated time. Only this one date leaves the server; nothing else from the private record does.
+ */
+export function memberSinceOf(profile, settings, nowMs = Date.now()) {
+  const candidates = [profile?.createdAt, settings?.createdAt]
+    .map(value => (typeof value?.toMillis === 'function' ? value.toMillis() : null))
+    .filter(ms => Number.isFinite(ms) && ms > 0 && ms <= nowMs + 24 * 60 * 60 * 1000);
+  return candidates.length ? new Date(Math.min(...candidates)).toISOString() : null;
 }
 
 /** How the viewer and the member are connected right now, from records only the two of them can see. */
@@ -90,7 +107,7 @@ export async function profileView(db, uid, memberId) {
   const profileSnap = await db.doc(`users/${memberId}/public/profile`).get();
   if (memberId === uid) {
     if (!profileSnap.exists) throw fail(404, 'profile_unavailable');
-    return { self: true, member: shapeProfile(memberId, profileSnap.data()), relation: { state: 'self' }, blocked: null };
+    return { self: true, member: { ...shapeProfile(memberId, profileSnap.data()), memberSince: memberSinceOf(profileSnap.data(), viewerSettings.data()) }, relation: { state: 'self' }, blocked: null, currentVibe: await vibeOnProfile(db, memberId, { self: true }) };
   }
 
   const blockedByMe = viewerSettings.data()?.blockedPartnerIds;
@@ -108,5 +125,8 @@ export async function profileView(db, uid, memberId) {
   }
   const viewerSuspended = await db.doc(`suspensions/${uid}`).get();
   if (viewerSuspended.exists) throw fail(403, 'account_unavailable');
-  return { self: false, member: shapeProfile(memberId, profileSnap.data()), relation: await relationBetween(db, uid, memberId), blocked: null };
+  // The member's Current Vibe, only if their own setting lets this viewer see it and it has not expired (decided in api/_vibe.js).
+  const relation = await relationBetween(db, uid, memberId);
+  const currentVibe = await vibeOnProfile(db, memberId, { self: false, connected: relation.state === 'connected' });
+  return { self: false, member: { ...shapeProfile(memberId, profileSnap.data()), memberSince: memberSinceOf(profileSnap.data(), memberSettings.data()) }, relation, blocked: null, currentVibe };
 }

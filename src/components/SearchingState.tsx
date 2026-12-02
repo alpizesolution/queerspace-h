@@ -65,7 +65,9 @@ export const SearchingState: React.FC<SearchingStateProps> = ({
             </>
           )}
           <span className="relative w-20 h-20 rounded-full bg-raised border border-line flex items-center justify-center">
-            <Heart className={`w-8 h-8 ${stopped ? 'text-subtle' : 'text-berry fill-berry/30'}`} />
+            <span className={stopped ? 'inline-flex' : 'anim-heart-vibe'} data-testid="seek-heart">
+              <Heart className={`w-8 h-8 ${stopped ? 'text-subtle' : 'text-berry fill-berry/30'}`} />
+            </span>
           </span>
         </div>
 
@@ -73,16 +75,16 @@ export const SearchingState: React.FC<SearchingStateProps> = ({
           {error
             ? "Couldn't connect"
             : searchTimedOut
-            ? "No one's around yet"
+            ? "The stars haven't crossed paths yet."
             : mode === 'quick'
-              ? 'Finding someone…'
-              : 'Finding your match…'}
+              ? 'Finding Your Star…'
+              : 'Exploring the Stars…'}
         </h1>
         <p className="mt-2 text-[length:calc(15px_*_var(--fs,1))] text-muted">
           {error
             ? error
             : searchTimedOut
-            ? 'Try again in a moment, or drop by Galaxy.'
+            ? 'Your next connection might be just around the corner.'
             : (
               <>
                 Chatting as <span className="text-fg font-medium">{prefs.displayName}</span> ({prefs.pronouns})
@@ -107,7 +109,7 @@ export const SearchingState: React.FC<SearchingStateProps> = ({
           {stopped && (
             <button onClick={handleKeepSearching} className="btn btn-primary w-full">
               <RefreshCw className="w-4 h-4" />
-              Try again
+              {searchTimedOut && !error ? 'Explore again' : 'Try again'}
             </button>
           )}
           <button onClick={onCancel} className="btn btn-ghost w-full">
@@ -115,7 +117,7 @@ export const SearchingState: React.FC<SearchingStateProps> = ({
           </button>
         </div>
 
-        <p className="mt-6 flex items-center justify-center gap-1.5 text-[length:calc(13px_*_var(--fs,1))] text-subtle">
+        <p className="mt-6 flex items-center justify-center gap-1.5 text-[length:calc(13px_*_var(--fs,1))] text-subtle [html[data-theme='light']_&]:text-muted">
           <Shield className="w-3.5 h-3.5" />
           Anonymous and protected
         </p>

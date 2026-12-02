@@ -1,7 +1,8 @@
 import { auth } from '../lib/firebase.ts';
 
 /**
- * Member bans for admins. Every call goes to /api/moderation, which checks on the server that the caller is a real
+ * Member bans for admins. Every call is a POST to /api/admin-growth (the admin-only endpoint, which also serves the growth
+ * numbers on GET and shares its function so the deployment stays under the function limit). It checks on the server that the caller is a real
  * admin (the browser's idea of "admin" is never trusted) and records the change in moderation_log.
  * A ban is the account restriction that firestore.rules already enforce (suspensions/{uid}); nothing here hides UI only.
  */
@@ -71,7 +72,7 @@ async function call<T>(body: Record<string, unknown>): Promise<T> {
   if (!token) throw new ModerationError('unauthenticated');
   let response: Response;
   try {
-    response = await fetch('/api/moderation', {
+    response = await fetch('/api/admin-growth', {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify(body),

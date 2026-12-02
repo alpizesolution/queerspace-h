@@ -3,9 +3,23 @@ import { getApps, initializeApp, cert } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { FieldValue, Timestamp, getFirestore } from 'firebase-admin/firestore';
 import { createRequestHandlers } from './_requests.js';
+import { isEligibleMember } from './_adult.js';
 import { profileView } from './_profiles.js';
 import { createMediaHandlers, setNoStoreHeaders } from './_media.js';
+import { cardById, shapeStoredCard } from './_cards.js';
+import { NSFW_CARD_TEXT, nsfwCardById, shapeStoredNsfwCard } from './_nsfwCards.js';
+import { STICKER_TEXT, shapeStoredSticker, stickerById } from './_stickers.js';
+import { shapeStoredTest, testById, testInviteText } from './_tests.js';
+import { inboxWritesForMessage, previewText } from './_inbox.js';
+import { clearCurrentVibe, setCurrentVibe, vibeView } from './_vibe.js';
+import { sendSupportImage, supportImageView } from './_supportImages.js';
+import { backgroundImageView, pruneBackgroundImages, setBackgroundImage } from './_background.js';
+import { GAME_TEXT, isGuess, parseChallenge, shapeStoredGame } from './_game.js';
+import { GIF_TEXT, sharedGiphy, isGifId, limitGifSearches, limitGifSends, parseGifQuery, shapeStoredGif } from './_giphy.js';
+import { decodeMessageCursor, encodeMessageCursor, listChangesAfterPosition, listMessagesPage, parseMessageLimit } from './_messages.js';
 import { createPartnerCache, getOnePair, listPairsLegacy, listPairsPage, parsePageLimit, partnerSummaries, shapePair } from './_inbox.js';
+
+const giphy = sharedGiphy;
 
 const MAX_MESSAGE_LENGTH = 240;
 const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -38,6 +52,9 @@ function safeId(value) {
  * is sent at most twice and a quiet conversation costs nothing.
  */
 export const DELTA_OVERLAP_MS = 3000;
+
+/** The most changes one catch-up poll returns. When it returns this many, `more` is set and the app asks again. */
+export const DELTA_PAGE_LIMIT = 100;
 
 /** Cat-themed reactions shared with the MATCHING chat (src/utils/reactions.ts), plus the earlier set so old reactions still show and can be removed. */
 export const ALLOWED_REACTIONS = ['😻', '😹', '😽', '🙀', '😿', '❤️', '💜', '🥹', '😂', '✨'];
@@ -149,7 +166,21 @@ export default async function handler(req, res) {
       const view = req.query?.view || new URL(req.url || '/api/signals', 'http://localhost').searchParams.get('view');
       // No view means the invitations list, as always. A view this server does not know is an error, never that list, so a
       // newer app talking to an older server (or a typo) cannot be mistaken for a real answer.
-      if (view && !['messages', 'pairs', 'requests', 'profile'].includes(view)) return send(res, 400, { error: 'invalid_view' });
+      if (view && !['messages', 'pairs', 'requests', 'profile', 'gifs', 'vibe', 'background-image', 'support-image'].includes(view)) return send(res, 400, { error: 'invalid_view' });
+      if (view === 'gifs') {
+        // GIF search and trending for the picker. The key stays here; a suspended member gets nothing.
+        const [gifSuspension, gifSettings, gifProfile] = await Promise.all([
+          db.doc(`suspensions/${uid}`).get(), db.doc(`users/${uid}/private/settings`).get(), db.doc(`users/${uid}/public/profile`).get(),
+        ]);
+        if (gifSuspension.exists) return send(res, 403, { error: 'account_unavailable' });
+        // Only someone who can message (an adult with a saved profile) may spend the GIF quota.
+        if (!isEligibleMember(gifSettings.data(), gifProfile.data())) return send(res, 403, { error: 'not_allowed' });
+        const param = name => req.query?.[name] ?? new URL(req.url || '/api/signals', 'http://localhost').searchParams.get(name);
+        const query = parseGifQuery({ q: param('q'), limit: param('limit'), offset: param('offset') });
+        await limitGifSearches(db, uid);
+        res.setHeader('Cache-Control', 'private, no-store');
+        return send(res, 200, await giphy.browse(query));
+      }
       if (view === 'messages') {
         const pairId = req.query?.pairId || new URL(req.url || '/api/signals', 'http://localhost').searchParams.get('pairId');
         if (!safeId(pairId)) return send(res, 400, { error: 'invalid_request' });
@@ -171,27 +202,66 @@ export default async function handler(req, res) {
         if ((Array.isArray(ownBlocked) && ownBlocked.includes(otherUid))
           || (Array.isArray(otherBlocked) && otherBlocked.includes(uid))
           || ownSuspension.exists || otherSuspension.exists) {
-          return send(res, 403, { error: 'not_allowed' });
+          // One answer for a block (either way) and for a suspension, so the app can say "not available" without telling the member
+          // which it is or who did it. The record is untouched; nothing is deleted.
+          return send(res, 403, { error: 'conversation_unavailable' });
         }
         // After the first load the client sends `after` (the cursor it was given) and only gets messages that are new or
         // changed (a reaction) since then, instead of the whole history every few seconds.
         const afterParam = req.query?.after || new URL(req.url || '/api/signals', 'http://localhost').searchParams.get('after');
-        const afterMs = typeof afterParam === 'string' ? Date.parse(afterParam) : Number.NaN;
+        // `after` is either a time (an ordinary poll) or an exact position "seconds.nanos.id" (the continuation of a catch-up that was cut).
+        const afterPosition = typeof afterParam === 'string' && decodeMessageCursor(afterParam) ? afterParam : null;
+        const afterMs = afterPosition === null && typeof afterParam === 'string' ? Date.parse(afterParam) : Number.NaN;
         const pollStartedAt = Date.now();
         const messagesRef = db.collection('signalsPairs').doc(pairId).collection('messages');
-        const messageSnap = Number.isFinite(afterMs)
-          ? await messagesRef.where('updatedAt', '>', Timestamp.fromMillis(afterMs - DELTA_OVERLAP_MS)).orderBy('updatedAt', 'asc').limit(100).get()
-          : await messagesRef.orderBy('createdAt', 'asc').limit(100).get();
+        // A poll asks only for what changed since its cursor. Opening a conversation (or asking for earlier messages with `before`)
+        // reads a page of the NEWEST messages, newest page first, so a long conversation can never hide its latest messages.
+        const messageParam = name => req.query?.[name] || new URL(req.url || '/api/signals', 'http://localhost').searchParams.get(name);
+        let olderCursor = null;
+        let messageSnap;
+        if (afterPosition !== null) {
+          messageSnap = await listChangesAfterPosition(messagesRef, afterPosition, DELTA_PAGE_LIMIT);
+        } else if (Number.isFinite(afterMs)) {
+          messageSnap = await messagesRef.where('updatedAt', '>', Timestamp.fromMillis(afterMs - DELTA_OVERLAP_MS)).orderBy('updatedAt', 'asc').limit(DELTA_PAGE_LIMIT).get();
+        } else {
+          const page = await listMessagesPage(messagesRef, { limit: parseMessageLimit(messageParam('limit')), before: messageParam('before') });
+          if (page.invalid) return send(res, 400, { error: 'invalid_request' });
+          messageSnap = { docs: page.docs };
+          olderCursor = page.olderCursor;
+        }
+        // A catch-up that hit the 100 limit must not move its cursor past what it did not return (a tab that was away while a long run of
+        // messages arrived would otherwise lose the newest ones for good). The cursor then stops at the last change returned, and
+        // `more` tells the app to ask again straight away.
+        const isDelta = afterPosition !== null || Number.isFinite(afterMs);
+        const truncated = isDelta && messageSnap.docs.length >= DELTA_PAGE_LIMIT;
+        // Where to continue: the exact position (full-precision time and id) of the last change returned.
+        const lastDoc = truncated ? messageSnap.docs[messageSnap.docs.length - 1] : null;
+        const lastStamp = lastDoc?.data().updatedAt;
+        const continuation = lastDoc && lastStamp instanceof Timestamp ? encodeMessageCursor(lastStamp, lastDoc.id) : null;
         const photos = await media.photoViews(db, uid, messageSnap.docs);
         const messages = messageSnap.docs.map(snap => {
           const data = snap.data();
           const reactions = data.reactions && typeof data.reactions === 'object' ? data.reactions : {};
+          // A Comfort Card: the question always comes from the approved list, never from what is stored on the message.
+          // An NSFW Card carries only its id and category: its question is never sent (the app shows it only if the member's own setting allows).
+          // A Test Invitation: the name and description always come from the catalog, never from what is stored on the message.
+          const testInvite = data.kind === 'test' ? shapeStoredTest(data.test) : null;
+          const card = data.kind === 'card' ? (shapeStoredCard(data.card) ?? shapeStoredNsfwCard(data.card)) : null;
+          // Two Truths and a Lie: the answer is part of this only once the recipient's guess has been recorded.
+          const game = data.kind === 'game' ? shapeStoredGame(data.game, uid, data.senderId) : null;
           return {
             id: snap.id,
             senderId: data.senderId,
-            text: data.text,
+            text: card ? (card.deck === 'nsfw' ? NSFW_CARD_TEXT : card.question) : game ? GAME_TEXT : testInvite ? testInviteText(testById(testInvite.id)) : data.text,
             // A timed photo: its timer and state only, never where the image is kept.
             ...(data.kind === 'photo' ? { kind: 'photo', photo: photos.get(snap.id) ?? { durationSec: data.durationSec, status: 'expired', mine: data.senderId === uid } } : {}),
+            // A GIF: only the approved GIPHY addresses saved with it. A record that fails the check is shown as plain text.
+            ...(data.kind === 'gif' && shapeStoredGif(data.gif) ? { kind: 'gif', gif: shapeStoredGif(data.gif) } : {}),
+            // A sticker: only its id and pack, both re-read from the server's list. A record that is not on the list shows as plain text.
+            ...(data.kind === 'sticker' && shapeStoredSticker(data.sticker) ? { kind: 'sticker', sticker: shapeStoredSticker(data.sticker) } : {}),
+            ...(card ? { kind: 'card', card: { id: card.id, category: card.category, ...(card.deck ? { deck: card.deck } : {}) } } : {}),
+            ...(testInvite ? { kind: 'test', test: testInvite } : {}),
+            ...(game ? { kind: 'game', game } : {}),
             createdAt: data.createdAt?.toDate?.().toISOString?.() || null,
             replyTo: data.replyTo && typeof data.replyTo === 'object' ? {
               messageId: data.replyTo.messageId,
@@ -205,9 +275,30 @@ export default async function handler(req, res) {
             ),
           };
         });
-        return send(res, 200, { messages, cursor: deltaCursor(pollStartedAt) });
+        const cursor = continuation ?? deltaCursor(pollStartedAt);
+        return send(res, 200, { messages, cursor, ...(continuation ? { more: true } : {}), ...(isDelta ? {} : { olderCursor }) });
       }
       if (view === 'requests') return send(res, 200, await connectionRequests.list(db, uid));
+      if (view === 'support-image') {
+        // A picture in a support conversation, for that thread's member or an admin only (never a public link).
+        const param = name => req.query?.[name] || new URL(req.url || '/api/signals', 'http://localhost').searchParams.get(name);
+        const found = await supportImageView(db, uid, decoded, { threadId: param('threadId'), messageId: param('messageId') });
+        setNoStoreHeaders(res);
+        return send(res, 200, found);
+      }
+      if (view === 'background-image') {
+        // A member's saved profile background picture, for a viewer who may see that profile (same rules as opening the profile).
+        const memberId = req.query?.memberId || new URL(req.url || '/api/signals', 'http://localhost').searchParams.get('memberId');
+        const found = await backgroundImageView(db, uid, memberId);
+        setNoStoreHeaders(res);
+        return send(res, 200, found);
+      }
+      if (view === 'vibe') {
+        // Current Vibe (a 24-hour mood status): the same viewing rules as a profile, then the member's own setting, then expiry.
+        const memberId = req.query?.memberId || new URL(req.url || '/api/signals', 'http://localhost').searchParams.get('memberId');
+        res.setHeader('Cache-Control', 'private, no-store');
+        return send(res, 200, await vibeView(db, uid, memberId));
+      }
       if (view === 'profile') {
         const memberId = req.query?.memberId || new URL(req.url || '/api/signals', 'http://localhost').searchParams.get('memberId');
         return send(res, 200, await profileView(db, uid, memberId));
@@ -278,7 +369,8 @@ export default async function handler(req, res) {
       return send(res, outcome.status, outcome.body);
     }
 
-    // Connection requests from the Looking For board: sent, accepted, declined and withdrawn through one set of checks.
+    // Connection requests about a Looking For post or a regular Cosmos post: sent, accepted, declined and withdrawn through
+    // one set of checks, plus the author's pause switch for a Cosmos post.
     if (typeof action === 'string' && action.startsWith('request-')) {
       const outcome = await connectionRequests.handle(action, req.body || {}, uid, db);
       return send(res, outcome.status, outcome.body);
@@ -358,6 +450,19 @@ export default async function handler(req, res) {
       return send(res, result.replayed ? 200 : 201, result);
     }
 
+    // Profile background: store a new picture, and tidy up after the profile is saved. Only ever the signed-in member's own.
+    // Support Chat pictures: no timer, kept in the conversation, for the member and the team. See api/_supportImages.js.
+    if (action === 'support-image-send') {
+      const sent = await sendSupportImage(db, uid, decoded, req.body || {});
+      return send(res, sent.replayed ? 200 : 201, sent);
+    }
+    if (action === 'bg-image-set') return send(res, 200, await setBackgroundImage(db, uid, req.body || {}));
+    if (action === 'bg-image-prune') return send(res, 200, await pruneBackgroundImages(db, uid));
+
+    // Current Vibe: publish (or replace) and remove. Only ever the signed-in member's own; the id comes from the verified token.
+    if (action === 'vibe-set') return send(res, 200, await setCurrentVibe(db, uid, req.body || {}));
+    if (action === 'vibe-clear') return send(res, 200, await clearCurrentVibe(db, uid));
+
     if (action === 'react-message') {
       const pairId = req.body?.pairId;
       const messageId = req.body?.messageId;
@@ -399,7 +504,48 @@ export default async function handler(req, res) {
 
     if (action === 'send-message') {
       const pairId = req.body?.pairId;
-      const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+      const kind = req.body?.kind;
+      if (kind !== undefined && kind !== 'text' && kind !== 'gif' && kind !== 'card' && kind !== 'game' && kind !== 'test' && kind !== 'sticker') return send(res, 400, { error: 'invalid_message' });
+      const isGif = kind === 'gif';
+      const isCard = kind === 'card';
+      const isGame = kind === 'game';
+      // A Test Invitation is sent by its test's id alone; the words come from the server's catalog and nothing else is accepted.
+      const isTest = kind === 'test';
+      const testItem = isTest ? testById(req.body?.testId) : null;
+      if (isTest && (!testItem || ['text', 'test', 'name', 'url', 'description', 'cardId', 'gifId', 'gif', 'game', 'card'].some(field => req.body[field] !== undefined))) {
+        return send(res, 400, { error: 'invalid_test' });
+      }
+      if (!isTest && req.body?.testId !== undefined) return send(res, 400, { error: 'invalid_message' });
+      // A Two Truths and a Lie challenge carries the three statements, the answer and an optional note, and nothing else.
+      const challenge = isGame ? parseChallenge(req.body?.game) : null;
+      if (isGame && (!challenge.ok || ['text', 'cardId', 'gifId', 'card', 'gif'].some(field => req.body[field] !== undefined))) {
+        return send(res, 400, { error: challenge.ok ? 'invalid_game' : challenge.error });
+      }
+      if (!isGame && req.body?.game !== undefined) return send(res, 400, { error: 'invalid_message' });
+      // A Comfort Card is sent by its id alone. The question comes from the approved list on the server; any other field is refused.
+      // Either deck: a Comfort Card, or an NSFW Card (a separate list, for adults who have chosen to see mature content).
+      const nsfwCard = isCard ? nsfwCardById(req.body?.cardId) : null;
+      const card = isCard ? (nsfwCard ?? cardById(req.body?.cardId)) : null;
+      const cardDeck = nsfwCard ? 'nsfw' : null;
+      const cardView = card ? { id: card.id, category: card.category, ...(cardDeck ? { deck: cardDeck } : {}) } : null;
+      if (isCard && (!card || ['text', 'card', 'question', 'gifId', 'gif', 'category'].some(field => req.body[field] !== undefined))) {
+        return send(res, 400, { error: 'invalid_card' });
+      }
+      if (!isCard && req.body?.cardId !== undefined) return send(res, 400, { error: 'invalid_message' });
+      // A GIF is sent by its GIPHY id alone. A link, or anything else about the GIF, is never taken from the app.
+      const gifId = req.body?.gifId;
+      if (isGif && (!isGifId(gifId) || ['gif', 'url', 'gifUrl', 'text'].some(field => req.body[field] !== undefined))) {
+        return send(res, 400, { error: 'invalid_gif' });
+      }
+      if (!isGif && req.body?.gifId !== undefined) return send(res, 400, { error: 'invalid_message' });
+      // A sticker is sent by its id alone. The picture, its pack and its words come from the server's list; any other field is refused.
+      const isSticker = kind === 'sticker';
+      const stickerItem = isSticker ? stickerById(req.body?.stickerId) : null;
+      if (isSticker && (!stickerItem || ['text', 'sticker', 'stickerPackId', 'packId', 'path', 'url', 'src', 'file', 'cardId', 'gifId', 'gif', 'card', 'game', 'testId'].some(field => req.body[field] !== undefined))) {
+        return send(res, 400, { error: 'invalid_sticker' });
+      }
+      if (!isSticker && req.body?.stickerId !== undefined) return send(res, 400, { error: 'invalid_message' });
+      const text = isSticker ? STICKER_TEXT : isTest ? testInviteText(testItem) : isGif ? GIF_TEXT : isCard ? (cardDeck === 'nsfw' ? NSFW_CARD_TEXT : card.question) : isGame ? GAME_TEXT : typeof req.body?.text === 'string' ? req.body.text.trim() : '';
       const replyToInput = req.body?.replyTo;
       // The app picks the message id up front, so a retry after a dropped connection can't create a second copy.
       const requestedId = req.body?.messageId;
@@ -436,23 +582,47 @@ export default async function handler(req, res) {
       }
       const messageRef = pairRef.collection('messages').doc(requestedId ?? randomUUID());
       const stamp = FieldValue.serverTimestamp();
+      const replyBody = stored => (stored?.replyTo ? { ...stored.replyTo, senderId: stored.replyTo.sender === 'self' ? uid : otherUid } : null);
+      let gif = null;
+      if (isGif) {
+        // Only after the pair, block and suspension checks above, so nobody can spend GIPHY quota without being allowed to send.
+        const earlier = requestedId ? await messageRef.get() : null;
+        if (earlier?.exists) {
+          const prior = earlier.data();
+          const priorGif = shapeStoredGif(prior.gif);
+          if (prior.senderId !== uid || prior.kind !== 'gif' || !priorGif) return send(res, 409, { error: 'invalid_message' });
+          return send(res, 200, { id: messageRef.id, senderId: uid, text: GIF_TEXT, kind: 'gif', gif: priorGif, replyTo: replyBody(prior), reactions: [], createdAt: prior.createdAt?.toDate?.().toISOString?.() || new Date().toISOString() });
+        }
+        await limitGifSends(db, uid);
+        gif = await giphy.byId(gifId);
+      }
       try {
         // The message and the recipient's unread counter commit together. A retried send fails on create(), so the
         // whole batch is rejected and the counter is never incremented twice for one message.
         const batch = db.batch();
-        batch.create(messageRef, { senderId: uid, text, ...(replyTo ? { replyTo } : {}), createdAt: stamp, updatedAt: stamp });
-        batch.set(db.doc(`signalsInbox/${otherUid}`), { unread: { [pairId]: FieldValue.increment(1) } }, { merge: true });
+        batch.create(messageRef, { senderId: uid, text, ...(gif ? { kind: 'gif', gif } : {}), ...(isCard ? { kind: 'card', card: { id: card.id } } : {}), ...(isSticker ? { kind: 'sticker', sticker: { id: stickerItem.id, packId: stickerItem.packId } } : {}), ...(isTest ? { kind: 'test', test: { id: testItem.id } } : {}), ...(isGame ? { kind: 'game', game: { statements: challenge.statements, intro: challenge.intro, status: 'open' } } : {}), ...(replyTo ? { replyTo } : {}), createdAt: stamp, updatedAt: stamp });
+        // The answer goes in its own document, which no client can read, in the same commit as the card.
+        if (isGame) batch.create(pairRef.collection('gameSecrets').doc(messageRef.id), { senderId: uid, lie: challenge.lie, createdAt: stamp });
+        // The recipient's unread counter, and the latest-message line for both people's inbox rows, in the same write.
+        const writes = inboxWritesForMessage({ pairId, preview: previewText(text, isGif ? 'gif' : isTest ? 'test' : isCard ? (cardDeck === 'nsfw' ? 'nsfw-card' : 'card') : isGame ? 'game' : 'text'), ...(isGame ? { senderPreview: '✨ You sent a Two Truths and a Lie challenge.' } : {}), stamp, increment: FieldValue.increment });
+        batch.set(db.doc(`signalsInbox/${otherUid}`), writes.recipient, { merge: true });
+        batch.set(db.doc(`signalsInbox/${uid}`), writes.sender, { merge: true });
         await batch.commit();
       } catch (error) {
         // ALREADY_EXISTS: this exact send already went through (a retry). Answer with what was stored, never a copy.
         if (error?.code !== 6) throw error;
         const stored = (await messageRef.get()).data();
-        if (stored?.senderId !== uid) return send(res, 409, { error: 'invalid_message' });
+        if (stored?.senderId !== uid || (isGif && stored.kind !== 'gif') || (isCard && (stored.kind !== 'card' || stored.card?.id !== card.id)) || (isGame && stored.kind !== 'game') || (isSticker && (stored.kind !== 'sticker' || stored.sticker?.id !== stickerItem.id)) || (isTest && (stored.kind !== 'test' || stored.test?.id !== testItem.id))) return send(res, 409, { error: 'invalid_message' });
         return send(res, 200, {
           id: messageRef.id,
           senderId: uid,
           text: stored.text,
-          replyTo: stored.replyTo ? { ...stored.replyTo, senderId: stored.replyTo.sender === 'self' ? uid : otherUid } : null,
+          ...(stored.kind === 'gif' && shapeStoredGif(stored.gif) ? { kind: 'gif', gif: shapeStoredGif(stored.gif) } : {}),
+          ...(isCard ? { kind: 'card', card: cardView } : {}),
+          ...(isSticker ? { kind: 'sticker', sticker: { id: stickerItem.id, packId: stickerItem.packId } } : {}),
+          ...(isTest ? { kind: 'test', test: { id: testItem.id } } : {}),
+          ...(isGame ? { kind: 'game', game: shapeStoredGame(stored.game, uid, uid) } : {}),
+          replyTo: replyBody(stored),
           reactions: [],
           createdAt: stored.createdAt?.toDate?.().toISOString?.() || new Date().toISOString(),
         });
@@ -461,9 +631,84 @@ export default async function handler(req, res) {
         id: messageRef.id,
         senderId: uid,
         text,
+        ...(gif ? { kind: 'gif', gif } : {}),
+        ...(isCard ? { kind: 'card', card: cardView } : {}),
+        ...(isSticker ? { kind: 'sticker', sticker: { id: stickerItem.id, packId: stickerItem.packId } } : {}),
+        ...(isTest ? { kind: 'test', test: { id: testItem.id } } : {}),
+        ...(isGame ? { kind: 'game', game: shapeStoredGame({ statements: challenge.statements, intro: challenge.intro, status: 'open' }, uid, uid) } : {}),
         replyTo: replyTo ? { ...replyTo, senderId: replyTo.sender === 'self' ? uid : otherUid } : null,
         reactions: [],
         createdAt: new Date().toISOString(),
+      });
+    }
+
+    if (action === 'guess-game') {
+      // Two Truths and a Lie: the recipient's one guess. The answer is read here, on the server, and only written onto the card
+      // (where both members can then see it) in the same transaction that records the guess. See api/_game.js.
+      const pairId = req.body?.pairId;
+      const messageId = req.body?.messageId;
+      const guess = req.body?.guess;
+      if (!safeId(pairId) || !safeId(messageId) || !isGuess(guess)
+        || Object.keys(req.body).some(key => !['action', 'pairId', 'messageId', 'guess'].includes(key))) {
+        return send(res, 400, { error: 'invalid_guess' });
+      }
+      const pairRef = db.doc(`signalsPairs/${pairId}`);
+      const pairSnap = await pairRef.get();
+      if (!pairSnap.exists) return send(res, 404, { error: 'pair_not_found' });
+      const pair = pairSnap.data();
+      if (!Array.isArray(pair.participants) || !pair.participants.includes(uid)) return send(res, 403, { error: 'not_allowed' });
+      if (pair.status !== 'active') return send(res, 409, { error: 'pair_not_active' });
+      const otherUid = pair.participants.find(participant => participant !== uid);
+      if (!otherUid) return send(res, 403, { error: 'not_allowed' });
+      const [ownSettings, otherSettings, ownSuspension, otherSuspension] = await Promise.all([
+        db.doc(`users/${uid}/private/settings`).get(),
+        db.doc(`users/${otherUid}/private/settings`).get(),
+        db.doc(`suspensions/${uid}`).get(),
+        db.doc(`suspensions/${otherUid}`).get(),
+      ]);
+      const ownBlocked = ownSettings.data()?.blockedPartnerIds;
+      const otherBlocked = otherSettings.data()?.blockedPartnerIds;
+      if (ownSuspension.exists || otherSuspension.exists
+        || (Array.isArray(ownBlocked) && ownBlocked.includes(otherUid))
+        || (Array.isArray(otherBlocked) && otherBlocked.includes(uid))) {
+        return send(res, 403, { error: 'not_allowed' });
+      }
+      const messageRef = pairRef.collection('messages').doc(messageId);
+      const secretRef = pairRef.collection('gameSecrets').doc(messageId);
+      const result = await db.runTransaction(async tx => {
+        const [messageSnap, secretSnap] = await Promise.all([tx.get(messageRef), tx.get(secretRef)]);
+        const stored = messageSnap.exists ? messageSnap.data() : null;
+        if (!stored || stored.kind !== 'game' || !secretSnap.exists) throw Object.assign(new Error('game_not_found'), { statusCode: 404 });
+        const secret = secretSnap.data();
+        // Only the person the challenge was sent to may guess: not the one who made it, and (by the pair check above) no one else.
+        if (stored.senderId === uid || secret.senderId !== stored.senderId || stored.senderId !== otherUid) throw Object.assign(new Error('not_allowed'), { statusCode: 403 });
+        if (!isGuess(secret.lie)) throw Object.assign(new Error('game_not_found'), { statusCode: 404 });
+        const current = stored.game;
+        if (current?.status === 'complete') {
+          // One guess per game. The same guess again (a retry after a dropped connection) is answered with the recorded result;
+          // anything else is refused and changes nothing.
+          if (current.guess === guess) return { replayed: true, stored };
+          throw Object.assign(new Error('game_already_answered'), { statusCode: 409 });
+        }
+        const game = { ...current, status: 'complete', guess, lie: secret.lie, guessedBy: uid, guessedAt: Timestamp.now() };
+        tx.update(messageRef, { game, updatedAt: FieldValue.serverTimestamp() });
+        // Tell the person who made the challenge, through their own inbox document (the one their app already listens to): one more
+        // unread and a new latest line. Written only here, in the transaction that records the guess, so a retried or simultaneous
+        // guess can never add a second one. The words are fixed: they never say what was guessed or what the answer is.
+        tx.set(db.doc(`signalsInbox/${stored.senderId}`), { unread: { [pairId]: FieldValue.increment(1) }, last: { [pairId]: { text: previewText('', 'guess'), mine: false, at: FieldValue.serverTimestamp() } } }, { merge: true });
+        return { replayed: false, stored: { ...stored, game } };
+      });
+      const stored = result.stored;
+      return send(res, 200, {
+        id: messageId,
+        senderId: stored.senderId,
+        text: GAME_TEXT,
+        kind: 'game',
+        game: shapeStoredGame(stored.game, uid, stored.senderId),
+        createdAt: stored.createdAt?.toDate?.().toISOString?.() || null,
+        replyTo: null,
+        reactions: [],
+        replayed: result.replayed,
       });
     }
 
@@ -564,12 +809,14 @@ export default async function handler(req, res) {
         const senderId = invite.senderId;
         const recipientId = invite.recipientId;
         const pairRef = db.doc(`signalsPairs/${invitationId}`);
-        const [senderSettings, recipientSettings, senderSuspension, recipientSuspension, pairSnap] = await Promise.all([
+        const [senderSettings, recipientSettings, senderSuspension, recipientSuspension, pairSnap, existingPair] = await Promise.all([
           tx.get(db.doc(`users/${senderId}/private/settings`)),
           tx.get(db.doc(`users/${recipientId}/private/settings`)),
           tx.get(db.doc(`suspensions/${senderId}`)),
           tx.get(db.doc(`suspensions/${recipientId}`)),
           tx.get(pairRef),
+          // A conversation these two already have (from an earlier Signal or a connection request) is reused, never duplicated.
+          tx.get(db.collection('signalsPairs').where('participants', '==', [senderId, recipientId].sort()).where('status', '==', 'active').limit(1)),
         ]);
         const aBlocked = senderSettings.data()?.blockedPartnerIds;
         const bBlocked = recipientSettings.data()?.blockedPartnerIds;
@@ -579,6 +826,12 @@ export default async function handler(req, res) {
           tx.update(inviteRef, { status: 'declined', updatedAt: FieldValue.serverTimestamp() });
           resolved();
           return { status: 'declined' };
+        }
+        if (!existingPair.empty && !pairSnap.exists) {
+          const existingId = existingPair.docs[0].id;
+          tx.update(inviteRef, { status: 'accepted', updatedAt: FieldValue.serverTimestamp() });
+          resolved(acceptedNotification(existingId));
+          return { status: 'accepted', pairId: existingId };
         }
         if (pairSnap.exists) throw Object.assign(new Error('pair_already_exists'), { statusCode: 409 });
         tx.create(pairRef, {
