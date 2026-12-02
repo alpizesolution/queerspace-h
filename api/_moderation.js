@@ -14,7 +14,7 @@ import { getAuth } from 'firebase-admin/auth';
 import { FieldValue } from 'firebase-admin/firestore';
 import { HttpError, authenticate, getAdminApp, rateLimit, requireAdmin, safeId, send, sendError } from './_lib.js';
 
-export const BAN_SOURCES = ['echo_report', 'user_report', 'admin_user_management', 'manual'];
+export const BAN_SOURCES = ['echo_report', 'reply_report', 'user_report', 'admin_user_management', 'manual'];
 export const REASON_MAX = 300;
 /** Neutral wording stored where the member can read it. The moderator's own reason is never put there. */
 export const MEMBER_FACING_REASON = 'Restricted by the QueerSpace team';
@@ -42,6 +42,34 @@ export async function resolveEchoAuthor(db, echoId, tx = null) {
   return safeId(fromLog) ? fromLog : null;
 }
 
+/**
+ * The author of an Echo reply. The owner record (unsaid_reply_owners/{replyId}: { authorId, postId }) is the source of truth;
+ * if a reply was already removed through moderation its author was copied to the admin-only log first, so a removed reply can
+ * still be acted on. The record must belong to the Echo the moderator is looking at, so a reply id can't be paired with another Echo.
+ */
+export async function resolveReplyAuthor(db, postId, replyId, tx = null) {
+  const ownerRef = db.doc(`unsaid_reply_owners/${replyId}`);
+  const owner = tx ? await tx.get(ownerRef) : await ownerRef.get();
+  if (owner.exists) {
+    const data = owner.data() ?? {};
+    if (data.postId !== postId) throw new HttpError(409, 'reply_mismatch');
+    return safeId(data.authorId) ? data.authorId : null;
+  }
+  const logged = await db.collection('moderation_log').where('relatedReplyId', '==', replyId).where('action', '==', 'remove_reply').limit(1).get();
+  if (logged.empty) return null;
+  const entry = logged.docs[0].data();
+  if (entry.relatedEchoId !== postId) throw new HttpError(409, 'reply_mismatch');
+  return safeId(entry.targetUserId) ? entry.targetUserId : null;
+}
+
+/** The reply a request is about, or null when it is about an Echo or a member. A reply request names the reply and its Echo only. */
+function replyTargetOf(body) {
+  if (body.replyId === undefined) return null;
+  // A uid or an Echo id sent alongside would be a second idea of who to act on. It is refused, never used.
+  if (body.echoId !== undefined || body.uid !== undefined) throw new HttpError(400, 'ambiguous_target');
+  return { postId: idOf(body.postId, 'invalid_echo'), replyId: idOf(body.replyId, 'invalid_reply') };
+}
+
 async function accountExists(uid) {
   try {
     await getAuth(getAdminApp()).getUser(uid);
@@ -64,7 +92,29 @@ const toMillis = (value) => (value && typeof value.toMillis === 'function' ? val
 async function lookup(db, adminUid, body) {
   let targetUid;
   let echo = null;
-  if (body.echoId !== undefined) {
+  let reply = null;
+  const replyTarget = replyTargetOf(body);
+  if (replyTarget) {
+    const { postId, replyId } = replyTarget;
+    targetUid = await resolveReplyAuthor(db, postId, replyId);
+    const [live, parent, reports, removedLog] = await Promise.all([
+      db.doc(`unsaid/${postId}/replies/${replyId}`).get(),
+      db.doc(`unsaid/${postId}`).get(),
+      db.collection('reports').where('targetId', '==', `${postId}/${replyId}`).limit(100).get(),
+      db.collection('moderation_log').where('relatedReplyId', '==', replyId).where('action', '==', 'remove_reply').limit(1).get(),
+    ]);
+    // A removed reply's text was kept in the admin-only log at the moment it was removed, for exactly this purpose.
+    const kept = removedLog.empty ? null : removedLog.docs[0].data().replyText ?? null;
+    reply = {
+      id: replyId,
+      postId,
+      removed: !live.exists,
+      text: live.exists ? String(live.data().text ?? '') : kept,
+      parentRemoved: !parent.exists,
+      reportCount: reports.size,
+      reportReasons: reports.docs.slice(0, 5).map((d) => String(d.data().reason ?? '').replace(/^Unsaid reply:\s*/, '').slice(0, 300)),
+    };
+  } else if (body.echoId !== undefined) {
     const echoId = idOf(body.echoId, 'invalid_echo');
     targetUid = await resolveEchoAuthor(db, echoId);
     const [post, reports] = await Promise.all([db.doc(`unsaid/${echoId}`).get(), db.collection('reports').where('targetId', '==', echoId).limit(50).get()]);
@@ -79,7 +129,7 @@ async function lookup(db, adminUid, body) {
   } else {
     targetUid = idOf(body.uid, 'invalid_uid');
   }
-  if (!targetUid) return { echo, uid: null, error: 'author_unknown' };
+  if (!targetUid) return { echo, reply, uid: null, error: 'author_unknown' };
 
   const [profile, suspension, detail, exists, isAdminTarget] = await Promise.all([
     db.doc(`users/${targetUid}/public/profile`).get(),
@@ -104,6 +154,7 @@ async function lookup(db, adminUid, body) {
     banned: suspension.exists,
     ban,
     echo,
+    reply,
   };
 }
 
@@ -112,7 +163,14 @@ async function ban(db, adminUid, body) {
   let source;
   let echoId = null;
   let targetUid;
-  if (body.echoId !== undefined) {
+  const replyTarget = replyTargetOf(body);
+  if (replyTarget) {
+    // The member banned is whoever wrote this reply, read here from the owner record. No uid in the request is ever used.
+    echoId = replyTarget.postId;
+    source = 'reply_report';
+    targetUid = await resolveReplyAuthor(db, replyTarget.postId, replyTarget.replyId);
+    if (!targetUid) throw new HttpError(422, 'author_unknown');
+  } else if (body.echoId !== undefined) {
     echoId = idOf(body.echoId, 'invalid_echo');
     source = 'echo_report';
     targetUid = await resolveEchoAuthor(db, echoId);
@@ -124,15 +182,20 @@ async function ban(db, adminUid, body) {
   const reportId = body.reportId === undefined ? null : idOf(body.reportId, 'invalid_report');
   await assertBannable(db, adminUid, targetUid);
 
-  const removeEcho = body.removeEcho === true && echoId !== null;
+  const removeEcho = body.removeEcho === true && echoId !== null && !replyTarget;
+  const removeReplyToo = body.removeReply === true && replyTarget !== null;
   return db.runTransaction(async (tx) => {
     const suspensionRef = db.doc(`suspensions/${targetUid}`);
     const existing = await tx.get(suspensionRef);
     // The author can only be trusted at the moment of the write: re-read the owner record inside the transaction.
-    if (echoId && (await resolveEchoAuthor(db, echoId, tx)) !== targetUid) throw new HttpError(409, 'author_changed');
+    if (replyTarget) {
+      if ((await resolveReplyAuthor(db, replyTarget.postId, replyTarget.replyId, tx)) !== targetUid) throw new HttpError(409, 'author_changed');
+    } else if (echoId && (await resolveEchoAuthor(db, echoId, tx)) !== targetUid) throw new HttpError(409, 'author_changed');
+    const replyWrites = removeReplyToo ? await prepareReplyRemoval(db, tx, replyTarget) : null;
     if (existing.exists) {
       // A repeat click or a network retry: nothing changes and nothing new is logged. An Echo removal still goes through.
       if (removeEcho) removeEchoWrites(tx, db, echoId, targetUid, adminUid, reason, source, reportId);
+      if (replyWrites) applyReplyRemoval(tx, db, replyWrites, targetUid, adminUid, reason, source, reportId);
       return { ok: true, alreadyBanned: true, uid: targetUid };
     }
     tx.set(suspensionRef, {
@@ -148,23 +211,64 @@ async function ban(db, adminUid, body) {
       banReason: reason,
       banSource: source,
       relatedEchoId: echoId,
+      relatedReplyId: replyTarget ? replyTarget.replyId : null,
       reportId,
       bannedAt: FieldValue.serverTimestamp(),
     });
-    tx.set(db.collection('moderation_log').doc(), logEntry('ban', targetUid, adminUid, reason, source, echoId, reportId));
+    tx.set(
+      db.collection('moderation_log').doc(),
+      logEntry('ban', targetUid, adminUid, reason, source, echoId, reportId, replyTarget ? { relatedReplyId: replyTarget.replyId } : {})
+    );
     if (removeEcho) removeEchoWrites(tx, db, echoId, targetUid, adminUid, reason, source, reportId);
-    return { ok: true, alreadyBanned: false, uid: targetUid, echoRemoved: removeEcho };
+    if (replyWrites) applyReplyRemoval(tx, db, replyWrites, targetUid, adminUid, reason, source, reportId);
+    return { ok: true, alreadyBanned: false, uid: targetUid, echoRemoved: removeEcho, ...(replyTarget ? { replyRemoved: removeReplyToo } : {}) };
   });
 }
 
 function logEntry(action, targetUserId, adminUserId, reason, source, relatedEchoId, reportId = null, extra = {}) {
-  return { targetUserId, action, adminUserId, reason, source, relatedEchoId: relatedEchoId ?? null, reportId, createdAt: FieldValue.serverTimestamp(), ...extra };
+  return { targetUserId, action, adminUserId, reason, source, relatedEchoId: relatedEchoId ?? null, relatedReplyId: null, reportId, createdAt: FieldValue.serverTimestamp(), ...extra };
 }
 
 function removeEchoWrites(tx, db, echoId, targetUid, adminUid, reason, source, reportId) {
   tx.delete(db.doc(`unsaid/${echoId}`));
   tx.delete(db.doc(`unsaid_owners/${echoId}`));
   tx.set(db.collection('moderation_log').doc(), logEntry('remove_echo', targetUid, adminUid, reason || 'Echo removed', source, echoId, reportId));
+}
+
+/** Reads everything a reply removal needs (all reads first, as a transaction requires). */
+async function prepareReplyRemoval(db, tx, { postId, replyId }) {
+  const [reply, parent] = await Promise.all([tx.get(db.doc(`unsaid/${postId}/replies/${replyId}`)), tx.get(db.doc(`unsaid/${postId}`))]);
+  return { postId, replyId, replyExists: reply.exists, replyText: reply.exists ? String(reply.data().text ?? '').slice(0, 1000) : null, parentExists: parent.exists };
+}
+
+/** Writes the author and the reply's text to the log, then deletes the reply and its owner record. Nothing is banned here. */
+function applyReplyRemoval(tx, db, { postId, replyId, replyExists, replyText, parentExists }, authorId, adminUid, reason, source, reportId) {
+  // Already removed (a repeat click, or a second ban): there is nothing to remove, nothing new to log, and the owner record
+  // (if any is left) is not touched, so the author stays reachable.
+  if (!replyExists) return;
+  if (authorId) {
+    tx.set(
+      db.collection('moderation_log').doc(),
+      logEntry('remove_reply', authorId, adminUid, reason || 'Reply removed', source, postId, reportId, { relatedReplyId: replyId, replyText })
+    );
+  }
+  tx.delete(db.doc(`unsaid/${postId}/replies/${replyId}`));
+  tx.delete(db.doc(`unsaid_reply_owners/${replyId}`));
+  if (parentExists) tx.update(db.doc(`unsaid/${postId}`), { replyCount: FieldValue.increment(-1), lastReply: replyId });
+}
+
+/** Removes an Echo reply for moderation. Its author is written to the admin-only log first, so a removed reply can still be acted on. */
+async function removeReply(db, adminUid, body) {
+  const target = replyTargetOf(body);
+  if (!target) throw new HttpError(400, 'invalid_reply');
+  const reason = reasonOf(body.reason, { required: false }) || 'Removed by moderation';
+  const reportId = body.reportId === undefined ? null : idOf(body.reportId, 'invalid_report');
+  return db.runTransaction(async (tx) => {
+    const authorId = await resolveReplyAuthor(db, target.postId, target.replyId, tx);
+    const writes = await prepareReplyRemoval(db, tx, target);
+    applyReplyRemoval(tx, db, writes, authorId, adminUid, reason, 'reply_report', reportId);
+    return { ok: true, authorRecorded: Boolean(authorId), replyRemoved: writes.replyExists };
+  });
 }
 
 async function unban(db, adminUid, body) {
@@ -205,7 +309,7 @@ async function removeEcho(db, adminUid, body) {
   });
 }
 
-const ACTIONS = { lookup, ban, unban, 'remove-echo': removeEcho };
+const ACTIONS = { lookup, ban, unban, 'remove-echo': removeEcho, 'remove-reply': removeReply };
 
 /** The whole request: only a signed-in admin gets past the first two lines. */
 export async function handleModeration({ db, uid, decoded }, body) {

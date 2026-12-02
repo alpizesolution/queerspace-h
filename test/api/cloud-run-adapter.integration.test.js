@@ -148,3 +148,37 @@ test('CR-05: the existing admin-growth numbers still work through the adapter, f
   assert.equal((await get(undefined)).status, 401);
   assert.equal((await fetch(`${base}/api/admin-growth`, { method: 'DELETE', headers: { Authorization: `Bearer ${admin.token}` } })).status, 405);
 });
+
+test('CR-06: a reply author is resolved, banned and kept reachable after removal, through server.mjs, with the browser never naming the member', { skip }, async () => {
+  const admin = await newAdmin();
+  const member = await newUser();
+  const echoAuthor = await newUser();
+  const replyAuthor = await newUser();
+  const ids = { postId: 'echo-cr06-0001', replyId: 'reply-cr06-0001' };
+  await db.doc(`unsaid/${ids.postId}`).set({ kind: 'advice', text: 'Echo', createdAt: new Date(), hugs: 0, same: 0, flags: 0, replyCount: 1 });
+  await db.doc(`unsaid_owners/${ids.postId}`).set({ authorId: echoAuthor.uid });
+  await db.doc(`unsaid/${ids.postId}/replies/${ids.replyId}`).set({ text: 'hateful', createdAt: new Date() });
+  await db.doc(`unsaid_reply_owners/${ids.replyId}`).set({ authorId: replyAuthor.uid, postId: ids.postId });
+
+  // A member is refused and told nothing; no sign-in is a 401.
+  const refused = await post(member, { action: 'lookup', ...ids });
+  assert.equal(refused.status, 403);
+  assert.equal((await refused.text()).includes(replyAuthor.uid), false);
+  assert.equal((await post(undefined, { action: 'lookup', ...ids })).status, 401);
+
+  const lookup = await (await post(admin, { action: 'lookup', ...ids })).json();
+  assert.equal(lookup.uid, replyAuthor.uid);
+  assert.equal(lookup.reply.postId, ids.postId);
+
+  // Naming a member alongside a reply is refused; the server decides who wrote it.
+  const forged = await post(admin, { action: 'ban', ...ids, uid: member.uid, reason: 'x' });
+  assert.deepEqual([forged.status, (await forged.json()).error], [400, 'ambiguous_target']);
+  assert.equal((await db.doc(`suspensions/${member.uid}`).get()).exists, false);
+
+  assert.deepEqual(await (await post(admin, { action: 'remove-reply', ...ids })).json(), { ok: true, authorRecorded: true, replyRemoved: true });
+  const banned = await post(admin, { action: 'ban', ...ids, reason: 'Hate speech in a reply' });
+  assert.equal(banned.status, 200);
+  assert.equal((await banned.json()).uid, replyAuthor.uid);
+  assert.equal((await db.doc(`suspensions/${replyAuthor.uid}`).get()).exists, true);
+  assert.equal((await db.doc(`suspensions/${echoAuthor.uid}`).get()).exists, false);
+});

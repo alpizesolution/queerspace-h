@@ -1085,9 +1085,10 @@ service cloud.firestore {
         && !exists(unsaidReplyOwnerPath(replyId))
         && existsAfter(unsaidReplyPath(request.resource.data.postId, replyId));
 
-      // A moderator can clean the record up when removing a reply, but still cannot read it.
+      // Only the author can delete it. An admin removes a reply through the moderation API, which records the author in the
+      // admin-only log first, so a browser can never erase the link between a reported reply and the member who wrote it.
       allow delete: if isAuthenticated()
-        && (resource.data.authorId == request.auth.uid || isAdmin())
+        && resource.data.authorId == request.auth.uid
         && !existsAfter(unsaidReplyPath(resource.data.postId, replyId));
 
       allow update: if false;

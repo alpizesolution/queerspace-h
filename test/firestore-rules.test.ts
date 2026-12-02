@@ -1282,11 +1282,14 @@ test('EC-05: members CAN delete their own replies and posts, nobody else can, an
   await assertSucceeds(deleteReplyBatch(bob, 'w1', 'reply-bob-00001').commit());
   assert.equal((await assertSucceeds(bob.doc('unsaid/w1').get())).data()!.replyCount, 1);
   assert.equal((await assertSucceeds(bob.doc('unsaid/w1/replies/reply-bob-00001').get())).exists, false);
-  // A moderator can remove any reply, but still cannot read who wrote it.
+  // A moderator cannot read who wrote a reply, and cannot erase that record from a browser: they remove a reply through the
+  // moderation API, which writes the author to the admin-only log first (api/_moderation.js, tested in moderation-reply).
   await seedAdmin();
   const cha = adminDb();
   await assertFails(cha.doc('unsaid_reply_owners/reply-carol-0001').get());
-  await assertSucceeds(deleteReplyBatch(cha, 'w1', 'reply-carol-0001').commit());
+  await assertFails(deleteReplyBatch(cha, 'w1', 'reply-carol-0001').commit());
+  // The reply's author can still delete their own, as above.
+  await assertSucceeds(deleteReplyBatch(carol, 'w1', 'reply-carol-0001').commit());
   assert.equal((await assertSucceeds(bob.doc('unsaid/w1').get())).data()!.replyCount, 0);
   // The author deletes their own post (with its owner record), as before.
   const alice = testEnv.authenticatedContext('alice').firestore();
@@ -3295,6 +3298,32 @@ test('BAN-06: Echo ownership stays private: not even an admin can read unsaid_ow
   await assertFails(testEnv.authenticatedContext('bob').firestore().doc('unsaid_owners/e1').get());
   const snap = await assertSucceeds(testEnv.authenticatedContext('bob').firestore().doc('unsaid/e1').get());
   assert.equal('authorId' in (snap.data() ?? {}), false);
+});
+
+test('BAN-07: the author of a reply stays private from everyone but the server, and no browser (an admin included) can erase the link to it', async () => {
+  await seedAdmin();
+  await seedEcho('r1', 'alice', 'advice');
+  await seedReply('r1', 'reply-bob-00001', 'bob');
+  const admin = adminDb();
+  const alice = testEnv.authenticatedContext('alice').firestore();
+  // Not an admin, not the Echo's author, not another member can read who wrote a reply.
+  await assertFails(admin.doc('unsaid_reply_owners/reply-bob-00001').get());
+  await assertFails(alice.doc('unsaid_reply_owners/reply-bob-00001').get());
+  await assertFails(testEnv.authenticatedContext('erin').firestore().doc('unsaid_reply_owners/reply-bob-00001').get());
+  await assertFails(admin.collection('unsaid_reply_owners').get());
+  // The public reply carries no author.
+  const reply = await assertSucceeds(testEnv.authenticatedContext('erin').firestore().doc('unsaid/r1/replies/reply-bob-00001').get());
+  assert.equal(JSON.stringify(reply.data()).includes('bob'), false);
+  // An admin's browser can no longer delete the owner record (moderation goes through the API, which logs the author first).
+  await assertFails(admin.doc('unsaid_reply_owners/reply-bob-00001').delete());
+  await assertFails(deleteReplyBatch(admin, 'r1', 'reply-bob-00001').commit());
+  let ownerExists = false;
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    ownerExists = (await ctx.firestore().doc('unsaid_reply_owners/reply-bob-00001').get()).exists;
+  });
+  assert.equal(ownerExists, true);
+  // Neither can the moderation records be touched from a browser.
+  await assertFails(admin.doc('moderation_log/x1').set({ action: 'remove_reply' }));
 });
 
 test('GIF-01: no client can create, change, read or delete a GIF message; only the Signals API can', async () => {
