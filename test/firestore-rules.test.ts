@@ -1814,13 +1814,15 @@ test('SU-01: A chat partner CAN auto-suspend someone they reported as underage; 
   await assertFails(alice.doc('suspensions/bob').update({ reason: 'x' }));
 });
 
-test('SU-02: Admins CAN suspend and lift; members cannot use the admin form', async () => {
+test('SU-02: Admins CAN read restrictions but CANNOT write or lift them from a browser (the moderation API does that)', async () => {
   await seedAdmin();
   const suspension = { source: 'admin', reason: UNDERAGE, createdAt: now(), reportId: 'r1' };
   await assertFails(testEnv.authenticatedContext('alice').firestore().doc('suspensions/bob').set(suspension));
-  await assertSucceeds(adminDb().doc('suspensions/bob').set(suspension));
+  await assertFails(adminDb().doc('suspensions/bob').set(suspension));
+  await seedSuspension('bob');
   await assertSucceeds(adminDb().collection('suspensions').get());
-  await assertSucceeds(adminDb().doc('suspensions/bob').delete());
+  await assertFails(adminDb().doc('suspensions/bob').delete());
+  await assertFails(adminDb().doc('suspensions/bob').update({ reason: 'x' }));
 });
 
 test('SU-03: A suspended account CANNOT match, chat or post publicly, but CAN still message support', async () => {
@@ -3189,6 +3191,110 @@ test('PH-01: no client can read, write or list timed-photo records, and message 
     await assertFails(fs.doc('signalsPairs/p1/messages/x1').update({ durationSec: 99 }));
   }
   await assertFails(testEnv.unauthenticatedContext().firestore().doc('signalsMedia/m1').get());
+});
+
+// ------------------------------------------------------------------
+// Member bans (suspensions + moderation_log). Admin bans are written by api/_moderation.js with the Admin SDK,
+// which bypasses these rules, so the rules' job is to refuse everyone else and to enforce the restriction.
+// ------------------------------------------------------------------
+test('BAN-01: Nobody can ban, unban or edit a ban from a browser, and a member cannot set a banned flag on their own records', async () => {
+  await seedAdmin();
+  const banDoc = { source: 'admin', reason: 'x', createdAt: now(), banned: true, bannedBy: 'cha', banReason: 'x' };
+  for (const fs of [testEnv.authenticatedContext('alice').firestore(), adminDb()]) {
+    await assertFails(fs.doc('suspensions/bob').set(banDoc));
+    await assertFails(fs.doc('suspensions/alice').set(banDoc));
+  }
+  await seedSuspension('bob');
+  const bob = testEnv.authenticatedContext('bob').firestore();
+  await assertFails(bob.doc('suspensions/bob').delete());
+  await assertFails(bob.doc('suspensions/bob').update({ banned: false }));
+  await assertFails(adminDb().doc('suspensions/bob').delete());
+  // Self-service: a member can't put ban fields on their own profile or settings either.
+  const alice = testEnv.authenticatedContext('alice').firestore();
+  await assertFails(alice.doc('users/alice/public/profile').update({ banned: false }));
+  await assertFails(alice.doc('users/alice/private/settings').update({ banned: false, updatedAt: new Date() }));
+});
+
+test('BAN-02: Moderator notes and the audit log are readable by admins only and writable by nobody', async () => {
+  await seedAdmin();
+  await seedSuspension('bob');
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc('suspensions/bob/private/ban').set({ bannedBy: 'cha', banReason: 'internal note', relatedEchoId: 'e1' });
+    await ctx.firestore().doc('moderation_log/l1').set({ targetUserId: 'bob', action: 'ban', adminUserId: 'cha', reason: 'x', createdAt: new Date() });
+  });
+  const bob = testEnv.authenticatedContext('bob').firestore();
+  // The banned member can see that they are restricted, but never the note, the admin, or the log.
+  await assertSucceeds(bob.doc('suspensions/bob').get());
+  await assertFails(bob.doc('suspensions/bob/private/ban').get());
+  await assertFails(bob.doc('moderation_log/l1').get());
+  await assertFails(bob.collection('moderation_log').get());
+  await assertFails(testEnv.authenticatedContext('alice').firestore().doc('moderation_log/l1').get());
+  // A non-Google session is not an admin, even with an admins/{uid} document.
+  await assertFails(testEnv.authenticatedContext('cha').firestore().doc('moderation_log/l1').get());
+  await assertSucceeds(adminDb().doc('moderation_log/l1').get());
+  await assertSucceeds(adminDb().doc('suspensions/bob/private/ban').get());
+  for (const fs of [adminDb(), bob]) {
+    await assertFails(fs.doc('moderation_log/l2').set({ targetUserId: 'bob', action: 'unban', adminUserId: 'cha', reason: 'x', createdAt: new Date() }));
+    await assertFails(fs.doc('moderation_log/l1').update({ reason: 'rewritten' }));
+    await assertFails(fs.doc('moderation_log/l1').delete());
+    await assertFails(fs.doc('suspensions/bob/private/ban').set({ banReason: 'x' }));
+  }
+});
+
+test('BAN-03: A banned member CANNOT create an Echo, reply to an Echo, post, reply, react or flag, but everyone else still can', async () => {
+  await seedSuspension('bob');
+  await seedUnsaid('e1', 'alice');
+  await seedCommunityPost('c1', 'alice');
+  await assertFails(postUnsaidAs('bob', 'b1'));
+  await assertFails(reactAs('bob', 'e1', 'hugs'));
+  await assertFails(stampedAdd('bob', 'community_posts', communityPost('bob'), 'communityPost'));
+  await assertFails(replyAs('bob', 'c1'));
+  await assertFails(likeAs('bob', 'c1', 1));
+  await seedEcho('adv1', 'alice', 'advice');
+  await assertFails(replyAsFull('bob', 'adv1', 'reply-bob-00001'));
+  await assertFails(stampedAdd('bob', 'public_room_messages', roomMessage('bob'), 'publicRoom'));
+  const bobFs = testEnv.authenticatedContext('bob').firestore();
+  const flag = bobFs.batch();
+  flag.update(bobFs.doc('unsaid/e1'), { flags: firebase.firestore.FieldValue.increment(1) });
+  flag.set(bobFs.doc('unsaid/e1/flags/bob'), { createdAt: now() });
+  await assertFails(flag.commit());
+  // Reading stays open: a ban is read-only access, not a lockout.
+  await assertSucceeds(bobFs.doc('unsaid/e1').get());
+  await assertSucceeds(bobFs.doc('community_posts/c1').get());
+  // Others are unaffected.
+  await assertSucceeds(postUnsaidAs('carol', 'ok1'));
+  await assertSucceeds(reactAs('carol', 'e1', 'hugs'));
+  await assertSucceeds(replyAs('carol', 'c1'));
+  await assertSucceeds(replyAsFull('carol', 'adv1', 'reply-carol-0001'));
+});
+
+test('BAN-04: A ban applies at once to an already-signed-in member, and lifting it restores participation', async () => {
+  await assertSucceeds(postUnsaidAs('bob', 'before'));
+  await seedSuspension('bob');
+  await assertFails(postUnsaidAs('bob', 'during'));
+  await testEnv.withSecurityRulesDisabled(async (ctx) => { await ctx.firestore().doc('suspensions/bob').delete(); });
+  await seedStamp('bob', 'unsaid', 3600);
+  await assertSucceeds(postUnsaidAs('bob', 'after'));
+});
+
+test('BAN-05: A banned member CAN delete their own Echo and still reach support', async () => {
+  await seedUnsaid('mine', 'bob');
+  await seedSuspension('bob');
+  const bob = testEnv.authenticatedContext('bob').firestore();
+  const del = bob.batch();
+  del.delete(bob.doc('unsaid/mine'));
+  del.delete(bob.doc('unsaid_owners/mine'));
+  await assertSucceeds(del.commit());
+  await assertSucceeds(supportSend('bob', 'Please review my account'));
+});
+
+test('BAN-06: Echo ownership stays private: not even an admin can read unsaid_owners from a browser, so the UID is resolved on the server only', async () => {
+  await seedAdmin();
+  await seedUnsaid('e1', 'alice');
+  await assertFails(adminDb().doc('unsaid_owners/e1').get());
+  await assertFails(testEnv.authenticatedContext('bob').firestore().doc('unsaid_owners/e1').get());
+  const snap = await assertSucceeds(testEnv.authenticatedContext('bob').firestore().doc('unsaid/e1').get());
+  assert.equal('authorId' in (snap.data() ?? {}), false);
 });
 
 test('GIF-01: no client can create, change, read or delete a GIF message; only the Signals API can', async () => {

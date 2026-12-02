@@ -37,7 +37,7 @@ import { applyFilters, applyProfile, FilterFields, matchPrefsForMode, ProfileFie
 import { ProfileEditorSheet } from './components/ProfileEditorSheet.tsx';
 import { ProfileSetupGate, type ProfileLoadState } from './components/ProfileSetupGate.tsx';
 import { subscribeToUnreadSupportReplies } from './services/supportService.ts';
-import { getMySuspension } from './services/suspensionService.ts';
+import { getMySuspension, RESTRICTED_MESSAGE } from './services/suspensionService.ts';
 import { SuspendedNotice } from './components/SuspendedNotice.tsx';
 import { CheckCircle2, RadioTower } from 'lucide-react';
 import { AgeEligibilityGate } from './components/AgeEligibilityGate.tsx';
@@ -523,7 +523,7 @@ export default function App() {
     if (!isAdultBirthDate(userPrefs.birthDate)) { setAgeGateOpen(true); return; }
     if (userPrefs.profileComplete !== true) { setProfileEditOpen(true); showToast('Save your anonymous profile before matching.'); return; }
     if (suspended) {
-      showToast('Matching is paused on this account while the team reviews a report.');
+      showToast(RESTRICTED_MESSAGE);
       return;
     }
     setSetupInitialMode(mode);
