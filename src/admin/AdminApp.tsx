@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   ArrowLeft,
+  Ban,
   Check,
   Copy,
   Flag,
@@ -45,6 +46,7 @@ import { SupportTab } from './SupportTab.tsx';
 import { BirthdayCorrectionsTab } from './BirthdayCorrectionsTab.tsx';
 import { RoomTab } from './RoomTab.tsx';
 import { SuggestionsPage, ReportsPage } from './InboxPages.tsx';
+import { BanMemberModal } from './BanMemberModal.tsx';
 import { AdminToasts, SoundToggle, type AdminToast, MAX_TOASTS } from './AdminToasts.tsx';
 import { useAdminInbox } from './useAdminInbox.ts';
 import { adminSoundEnabled, playAdminChime, setAdminSoundEnabled } from '../utils/adminNotify.ts';
@@ -598,6 +600,12 @@ const ModerationTab: React.FC<{ onConfirm: (c: PendingConfirm) => void }> = ({ o
   const [unsaid, setUnsaid] = useState<AdminUnsaidPost[] | null>(null);
   const [community, setCommunity] = useState<CommunityPost[] | null>(null);
   const [error, setError] = useState(false);
+  const [banEcho, setBanEcho] = useState<string | null>(null);
+  const [uidInput, setUidInput] = useState('');
+  const [uidModal, setUidModal] = useState<'ban' | 'unban' | null>(null);
+  const uidValue = uidInput.trim();
+  const uidValid = /^[A-Za-z0-9_-]{8,128}$/.test(uidValue);
+  const [banNotice, setBanNotice] = useState<string | null>(null);
 
   useEffect(
     () =>
@@ -625,6 +633,38 @@ const ModerationTab: React.FC<{ onConfirm: (c: PendingConfirm) => void }> = ({ o
     <div className="space-y-8">
       <h1 className="text-2xl font-semibold tracking-tight">Moderation</h1>
       {error && <p className="card p-4 text-sm text-danger">Some items couldn’t load. Try again.</p>}
+      {banNotice && (
+        <p role="status" className="text-[length:calc(13px_*_var(--fs,1))] text-berry">
+          {banNotice}
+        </p>
+      )}
+
+      <section>
+        <h2 className="text-[length:calc(15px_*_var(--fs,1))] font-semibold mb-1">Member by UID</h2>
+        <p className="text-[length:calc(13px_*_var(--fs,1))] text-muted mb-3">
+          Ban or unban a member by their account ID. You’ll confirm the account before anything changes.
+        </p>
+        <div className="card p-4 flex flex-col sm:flex-row gap-2">
+          <input
+            type="text"
+            value={uidInput}
+            onChange={(e) => setUidInput(e.target.value)}
+            placeholder="Member UID"
+            aria-label="Member UID"
+            autoComplete="off"
+            spellCheck={false}
+            className="input flex-1 font-mono"
+          />
+          <div className="flex gap-2">
+            <button disabled={!uidValid} onClick={() => { setBanNotice(null); setUidModal('ban'); }} className="btn btn-secondary btn-sm !text-danger !border-danger/40 flex-1 sm:flex-none">
+              <Ban className="w-4 h-4" /> Ban Member
+            </button>
+            <button disabled={!uidValid} onClick={() => { setBanNotice(null); setUidModal('unban'); }} className="btn btn-secondary btn-sm flex-1 sm:flex-none">
+              <RotateCcw className="w-4 h-4" /> Unban Member
+            </button>
+          </div>
+        </div>
+      </section>
 
       <section>
         <h2 className="text-[length:calc(15px_*_var(--fs,1))] font-semibold mb-1">Flagged on Unsaid</h2>
@@ -647,7 +687,7 @@ const ModerationTab: React.FC<{ onConfirm: (c: PendingConfirm) => void }> = ({ o
                   </span>
                 </div>
                 <p className="font-serif text-[length:calc(17px_*_var(--fs,1))] text-fg leading-relaxed whitespace-pre-wrap break-words">{p.text}</p>
-                <div className="flex gap-2 mt-3">
+                <div className="flex flex-wrap gap-2 mt-3">
                   <button
                     onClick={async () => {
                       await restoreUnsaid(p.id);
@@ -672,6 +712,15 @@ const ModerationTab: React.FC<{ onConfirm: (c: PendingConfirm) => void }> = ({ o
                     className="btn btn-danger btn-sm"
                   >
                     <Trash2 className="w-4 h-4" /> Remove
+                  </button>
+                  <button
+                    onClick={() => {
+                      setBanNotice(null);
+                      setBanEcho(p.id);
+                    }}
+                    className="btn btn-secondary btn-sm !text-danger !border-danger/40"
+                  >
+                    <Ban className="w-4 h-4" /> Ban Member
                   </button>
                 </div>
               </li>
@@ -720,6 +769,33 @@ const ModerationTab: React.FC<{ onConfirm: (c: PendingConfirm) => void }> = ({ o
         )}
       </section>
 
+      {uidModal && (
+        <BanMemberModal
+          mode={uidModal}
+          target={{ uid: uidValue }}
+          source="admin_user_management"
+          onClose={() => setUidModal(null)}
+          onDone={(outcome) => {
+            setUidModal(null);
+            setUidInput('');
+            setBanNotice(outcome.message);
+          }}
+        />
+      )}
+
+      {banEcho && (
+        <BanMemberModal
+          mode="ban"
+          target={{ echoId: banEcho }}
+          source="echo_report"
+          onClose={() => setBanEcho(null)}
+          onDone={(outcome) => {
+            if (outcome.echoRemoved) setUnsaid((prev) => prev?.filter((x) => x.id !== banEcho) ?? prev);
+            setBanEcho(null);
+            setBanNotice(outcome.message);
+          }}
+        />
+      )}
     </div>
   );
 };

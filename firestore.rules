@@ -18,7 +18,9 @@ service cloud.firestore {
     function hasNoPrivilegedFields() {
       return !('role' in request.resource.data) &&
              !('isAdmin' in request.resource.data) &&
-             !('isModerator' in request.resource.data);
+             !('isModerator' in request.resource.data) &&
+             !('banned' in request.resource.data) &&
+             !('banSource' in request.resource.data);
     }
 
     // Validates that a conversation has exactly 2 distinct UIDs, including request.auth.uid
@@ -454,6 +456,7 @@ service cloud.firestore {
         allow read: if isOwner(userId);
         allow create: if isOwner(userId)
           && isEligibleMember(request.auth.uid)
+          && !isSuspended()
           && request.resource.data.keys().hasOnly(['type', 'createdAt'])
           && request.resource.data.type in ['heart', 'laugh', 'hug', 'fire', 'cry']
           && request.resource.data.createdAt == request.time
@@ -521,6 +524,7 @@ service cloud.firestore {
       // Like: +1 with a new likes/{uid} doc. Unlike: -1 while removing it.
       allow update: if isAuthenticated()
         && isEligibleMember(request.auth.uid)
+        && !isSuspended()
         && counterMoves('likes', 1)
         && !exists(/databases/$(database)/documents/community_posts/$(postId)/likes/$(request.auth.uid))
         && existsAfter(/databases/$(database)/documents/community_posts/$(postId)/likes/$(request.auth.uid));
@@ -530,7 +534,7 @@ service cloud.firestore {
         && exists(/databases/$(database)/documents/community_posts/$(postId)/likes/$(request.auth.uid))
         && !existsAfter(/databases/$(database)/documents/community_posts/$(postId)/likes/$(request.auth.uid));
       // Reply: +1, written in the same batch as the reply (checked on the reply doc).
-      allow update: if isAuthenticated() && isEligibleMember(request.auth.uid) && counterMoves('replyCount', 1) && slowMode('communityReply', 5);
+      allow update: if isAuthenticated() && isEligibleMember(request.auth.uid) && !isSuspended() && counterMoves('replyCount', 1) && slowMode('communityReply', 5);
       // Admin removing a reply: -1.
       allow update: if isAdmin() && counterMoves('replyCount', -1);
 
@@ -542,6 +546,7 @@ service cloud.firestore {
         allow delete: if isAdmin() && !exists(postPath(postId));
         allow create: if isOwner(userId)
           && isEligibleMember(request.auth.uid)
+          && !isSuspended()
           && request.resource.data.keys().hasOnly(['createdAt'])
           && request.resource.data.createdAt == request.time
           && getAfter(postPath(postId)).data.likes == get(postPath(postId)).data.likes + 1;
@@ -757,6 +762,7 @@ service cloud.firestore {
       // Counters added after launch (felt, strong, proud, cry) start missing and count from 0.
       allow update: if isAuthenticated()
         && isEligibleMember(request.auth.uid)
+        && !isSuspended()
         && (bumpsOnly('hugs') || bumpsOnly('same') || bumpsOnly('felt') || bumpsOnly('strong') || bumpsOnly('proud')
             || bumpsOnly('cry'))
         && !exists(/databases/$(database)/documents/unsaid/$(postId)/reactions/$(request.auth.uid))
@@ -766,6 +772,7 @@ service cloud.firestore {
       // A flag: +1 on 'flags' alongside a new flags/{uid} doc.
       allow update: if isAuthenticated()
         && isEligibleMember(request.auth.uid)
+        && !isSuspended()
         && bumpsOnly('flags')
         && !exists(/databases/$(database)/documents/unsaid/$(postId)/flags/$(request.auth.uid))
         && existsAfter(/databases/$(database)/documents/unsaid/$(postId)/flags/$(request.auth.uid));
@@ -782,6 +789,7 @@ service cloud.firestore {
         allow read: if isOwner(userId);
         allow create: if isOwner(userId)
           && isEligibleMember(request.auth.uid)
+          && !isSuspended()
           && request.resource.data.keys().hasOnly(['type', 'createdAt'])
           && request.resource.data.type in ['hugs', 'same', 'felt', 'strong', 'proud', 'cry']
           && request.resource.data.createdAt == request.time
@@ -902,25 +910,17 @@ service cloud.firestore {
     }
 
     // ====================================================
-    // 8. SUSPENSIONS
+    // 8. SUSPENSIONS (member bans)
     // ====================================================
-    // suspensions/{uid} pauses an account (see isSuspended). Only admins can lift one.
+    // suspensions/{uid} restricts an account (see isSuspended). Admin bans and unbans are written only by the
+    // moderation API (Admin SDK, api/_moderation.js), which verifies the admin and records every change in
+    // moderation_log. A member can read their own document (to see that they are restricted) but nothing in it
+    // is a moderator note: those live in suspensions/{uid}/private/ban, which only admins can read.
 
     match /suspensions/{userId} {
       allow read: if isOwner(userId) || isAdmin();
 
-      // An admin suspends from the Inbox.
-      allow create: if isAdmin()
-        && request.resource.data.keys().hasAll(['source', 'reason', 'createdAt'])
-        && request.resource.data.keys().hasOnly(['source', 'reason', 'createdAt', 'reportId'])
-        && request.resource.data.source == 'admin'
-        && request.resource.data.reason is string
-        && request.resource.data.reason.size() >= 1
-        && request.resource.data.reason.size() <= 300
-        && (!('reportId' in request.resource.data) || request.resource.data.reportId is string)
-        && request.resource.data.createdAt == request.time;
-
-      // Automatic: someone reporting their chat partner as underage pauses that partner
+      // Automatic: someone reporting their chat partner as underage restricts that partner
       // until an admin reviews it. Only a real partner from that conversation can do this.
       allow create: if isAuthenticated()
         && request.auth.uid != userId
@@ -935,8 +935,19 @@ service cloud.firestore {
         && request.resource.data.convId is string
         && get(/databases/$(database)/documents/conversations/$(request.resource.data.convId)).data.participants.hasAll([request.auth.uid, userId]);
 
-      allow update: if false;
-      allow delete: if isAdmin();
+      // Nobody changes or lifts a restriction from a browser, admins included: that goes through the moderation API.
+      allow update, delete: if false;
+
+      match /private/{detailId} {
+        allow read: if isAdmin();
+        allow write: if false;
+      }
+    }
+
+    // Append-only history of bans, unbans and Echo removals (who, what, why, when). Written by the API only.
+    match /moderation_log/{entryId} {
+      allow read: if isAdmin();
+      allow write: if false;
     }
 
     // ====================================================

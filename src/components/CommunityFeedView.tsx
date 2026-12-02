@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { RESTRICTED_MESSAGE } from '../services/suspensionService.ts';
 import { ArrowLeft, ArrowUp, Info, Check, CheckCircle2, Heart, MessageCircle, Plus, Share, Trash2, X } from 'lucide-react';
 import { MemberAvatar } from './ProfileNav.tsx';
 import { ConfirmDialog, Sheet } from './Sheet.tsx';
@@ -94,7 +95,7 @@ const Replies: React.FC<{
       setText('');
       setError(null);
     } else {
-      setError(result === 'too-fast' ? 'Slow down a little, then try again.' : "Couldn't send. Check your connection.");
+      setError(result === 'restricted' ? RESTRICTED_MESSAGE : result === 'too-fast' ? 'Slow down a little, then try again.' : "Couldn't send. Check your connection.");
     }
   };
 
@@ -310,7 +311,9 @@ export const CommunityFeedView: React.FC<CommunityFeedViewProps> = ({
     setPosting(false);
     if (result !== 'ok') {
       setPostError(
-        result === 'too-fast'
+        result === 'restricted'
+          ? RESTRICTED_MESSAGE
+          : result === 'too-fast'
           ? 'You can post every 30 seconds. Take a breath and try again.'
           : "Couldn't post. Check your connection and try again."
       );

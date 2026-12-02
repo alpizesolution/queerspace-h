@@ -23,6 +23,7 @@ import {
   validateUnsaidText,
 } from '../services/unsaidService.ts';
 import { fetchIsCommunityAdmin } from '../services/communityService.ts';
+import { RESTRICTED_MESSAGE } from '../services/suspensionService.ts';
 import { whileActive } from '../utils/whileActive.ts';
 
 const REACTED_KEY = 'qs_unsaid_reacted';
@@ -158,6 +159,8 @@ export const UnsaidView: React.FC = () => {
       setAnonInfoOpen(false);
       setToast({ text: 'Your echo is out there.', ok: true });
       loadMyUnsaidIds().then((ids) => setMyIds(new Set(ids)));
+    } else if (result === 'restricted') {
+      setComposeError(RESTRICTED_MESSAGE);
     } else if (result === 'too-fast') {
       setComposeError('You can post once a minute. Take a breath and try again soon.');
     } else {

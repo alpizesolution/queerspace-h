@@ -15,6 +15,7 @@ import {
 } from 'firebase/firestore';
 import { auth, db, ensureAnonymousAuth, isFirebaseConfigured } from '../lib/firebase.ts';
 import { sanitizeMessageText } from '../utils/matching-logic.ts';
+import { isRestrictedNow } from './suspensionService.ts';
 
 /**
  * Echoes (the Unsaid wall): anonymous posts that stay visible until the author deletes them or moderation removes them.
@@ -242,7 +243,7 @@ export async function loadOlderUnsaid(before: number): Promise<{ posts: UnsaidPo
 /** Seconds between Unsaid posts; must match slowMode('unsaid', …) in firestore.rules. */
 export const UNSAID_SLOW_MODE_SECONDS = 60;
 
-export async function postUnsaid(kind: UnsaidKind, text: string): Promise<'posted' | 'too-fast' | 'failed'> {
+export async function postUnsaid(kind: UnsaidKind, text: string): Promise<'posted' | 'too-fast' | 'restricted' | 'failed'> {
   const checked = validateUnsaidText(text);
   if (!checked.ok || !db) return 'failed';
   try {
@@ -264,7 +265,8 @@ export async function postUnsaid(kind: UnsaidKind, text: string): Promise<'poste
     return 'posted';
   } catch (err) {
     console.warn('[Unsaid] Could not post:', err);
-    return (err as { code?: string })?.code === 'permission-denied' ? 'too-fast' : 'failed';
+    if ((err as { code?: string })?.code !== 'permission-denied') return 'failed';
+    return (await isRestrictedNow()) ? 'restricted' : 'too-fast';
   }
 }
 
