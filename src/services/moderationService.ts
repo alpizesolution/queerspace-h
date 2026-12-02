@@ -7,7 +7,7 @@ import { auth } from '../lib/firebase.ts';
  * A ban is the account restriction that firestore.rules already enforce (suspensions/{uid}); nothing here hides UI only.
  */
 
-export type BanSource = 'echo_report' | 'user_report' | 'admin_user_management' | 'manual';
+export type BanSource = 'echo_report' | 'reply_report' | 'user_report' | 'admin_user_management' | 'manual';
 
 export interface BanDetails {
   bannedAt: number | null;
@@ -24,6 +24,18 @@ export interface EchoContext {
   reportReasons: string[];
 }
 
+export interface ReplyContext {
+  id: string;
+  /** The Echo this reply was written under. */
+  postId: string;
+  removed: boolean;
+  /** The reply's text, kept in the admin-only log if it was already removed through moderation. */
+  text: string | null;
+  parentRemoved: boolean;
+  reportCount: number;
+  reportReasons: string[];
+}
+
 export interface MemberLookup {
   /** null when the Echo's author can't be determined (no owner record). */
   uid: string | null;
@@ -34,6 +46,7 @@ export interface MemberLookup {
   banned?: boolean;
   ban?: BanDetails | null;
   echo: EchoContext | null;
+  reply?: ReplyContext | null;
   error?: 'author_unknown';
 }
 
@@ -43,6 +56,7 @@ export interface ModerationResult {
   alreadyBanned?: boolean;
   alreadyUnbanned?: boolean;
   echoRemoved?: boolean;
+  replyRemoved?: boolean;
   authorRecorded?: boolean;
 }
 
@@ -51,6 +65,9 @@ const MESSAGES: Record<string, string> = {
   cannot_ban_admin: 'Admin accounts can’t be banned from here.',
   user_not_found: 'That account no longer exists.',
   author_unknown: 'This Echo’s author can’t be identified, so there is no member to ban.',
+  reply_mismatch: 'This reply doesn’t belong to that Echo. Reload and try again.',
+  invalid_reply: 'That isn’t a valid reply.',
+  ambiguous_target: 'Something went wrong. Reload and try again.',
   author_changed: 'This Echo’s record changed. Reload and try again.',
   reason_required: 'A ban reason is required.',
   reason_too_long: 'Keep the reason under 300 characters.',
@@ -86,21 +103,29 @@ async function call<T>(body: Record<string, unknown>): Promise<T> {
 }
 
 /** What a moderator sees before confirming: who the member is, any current ban, and the Echo with its reports. */
-export const lookupMember = (target: { uid: string } | { echoId: string }) => call<MemberLookup>({ action: 'lookup', ...target });
+export const lookupMember = (target: { uid: string } | { echoId: string } | { postId: string; replyId: string }) => call<MemberLookup>({ action: 'lookup', ...target });
 
 export const banMember = (input: {
   uid?: string;
   echoId?: string;
+  /** A reply and its Echo: the server reads the reply's author itself. A uid is never sent with these. */
+  postId?: string;
+  replyId?: string;
   reportId?: string;
   reason: string;
   source?: BanSource;
   removeEcho?: boolean;
+  removeReply?: boolean;
 }) => call<ModerationResult>({ action: 'ban', ...input });
 
 export const unbanMember = (uid: string, reason?: string) => call<ModerationResult>({ action: 'unban', uid, reason });
 
 /** Removes an Echo only. The author is not banned and nothing else they wrote is touched. */
 export const removeEchoForModeration = (echoId: string, reportId?: string) => call<ModerationResult>({ action: 'remove-echo', echoId, reportId });
+
+/** Removes an Echo reply only. The server records its author privately first; nobody is banned. */
+export const removeReplyForModeration = (postId: string, replyId: string, reportId?: string) =>
+  call<ModerationResult>({ action: 'remove-reply', postId, replyId, reportId });
 
 /** The last characters of a UID, which the moderator retypes so the wrong account is hard to ban by accident. */
 export const CONFIRM_SUFFIX_LENGTH = 6;

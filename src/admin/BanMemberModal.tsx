@@ -13,13 +13,17 @@ import {
 } from '../services/moderationService.ts';
 
 /** What the moderator is acting on: a member's UID, or an Echo whose (anonymous) author the server resolves. */
-export type ModerationTarget = { uid: string; echoId?: undefined } | { echoId: string; uid?: undefined };
+export type ModerationTarget =
+  | { uid: string; echoId?: undefined; replyId?: undefined; postId?: undefined }
+  | { echoId: string; uid?: undefined; replyId?: undefined; postId?: undefined }
+  | { postId: string; replyId: string; uid?: undefined; echoId?: undefined };
 
 export interface ModerationOutcome {
   message: string;
   uid: string;
   banned: boolean;
   echoRemoved?: boolean;
+  replyRemoved?: boolean;
 }
 
 interface Props {
@@ -47,6 +51,8 @@ const Row: React.FC<{ label: string; children: React.ReactNode }> = ({ label, ch
  * end of the UID, and the buttons lock while a request is running so a double click or a retry can't repeat it.
  */
 export const BanMemberModal: React.FC<Props> = ({ mode, target, source, reportId, reportCount, onClose, onDone }) => {
+  // What goes to the server names the Echo or the reply, never the member: the server finds the author itself.
+  const lookupTarget = target.replyId !== undefined ? { postId: target.postId, replyId: target.replyId } : target.echoId !== undefined ? { echoId: target.echoId } : { uid: target.uid };
   const [info, setInfo] = useState<MemberLookup | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [reason, setReason] = useState('');
@@ -58,7 +64,7 @@ export const BanMemberModal: React.FC<Props> = ({ mode, target, source, reportId
 
   useEffect(() => {
     let cancelled = false;
-    lookupMember(target.echoId !== undefined ? { echoId: target.echoId } : { uid: target.uid })
+    lookupMember(lookupTarget)
       .then((result) => !cancelled && setInfo(result))
       .catch((err) => !cancelled && setLoadError(err instanceof ModerationError ? err.message : 'Couldn’t load this member.'));
     return () => {
@@ -67,12 +73,15 @@ export const BanMemberModal: React.FC<Props> = ({ mode, target, source, reportId
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const reply = info?.reply ?? null;
   const uid = info?.uid ?? null;
   const suffix = uid ? uidConfirmSuffix(uid) : '';
   const blocked = !info
     ? null
     : !uid
-      ? 'This Echo’s author can’t be identified, so there is no member to ban.'
+      ? reply
+        ? 'This reply’s author can’t be identified, so there is no member to ban.'
+        : 'This Echo’s author can’t be identified, so there is no member to ban.'
       : info.isSelf
         ? 'This is your own account. You can’t ban yourself.'
         : info.isAdmin
@@ -88,20 +97,23 @@ export const BanMemberModal: React.FC<Props> = ({ mode, target, source, reportId
   const confirmed = typed.trim().toLowerCase() === suffix.toLowerCase();
   const canSubmit = Boolean(info && uid && !blocked && reasonOk && confirmed && !busy);
 
-  const submit = async (removeEcho: boolean) => {
+  const submit = async (removeContent: boolean) => {
     if (!canSubmit || inFlight.current || !uid) return;
     inFlight.current = true;
     setBusy(true);
     setError(null);
     try {
       if (isBan) {
-        const input = target.echoId !== undefined ? { echoId: target.echoId } : { uid };
-        const result = await banMember({ ...input, reportId, reason: reason.trim(), source, removeEcho });
+        const input = target.replyId !== undefined ? { postId: target.postId, replyId: target.replyId } : target.echoId !== undefined ? { echoId: target.echoId } : { uid };
+        const removeEcho = removeContent && target.echoId !== undefined;
+        const removeReply = removeContent && target.replyId !== undefined;
+        const result = await banMember({ ...input, reportId, reason: reason.trim(), source, removeEcho, removeReply });
         onDone({
-          message: result.alreadyBanned ? 'This member was already banned.' : removeEcho ? 'Member banned and Echo removed.' : 'Member banned successfully.',
+          message: result.alreadyBanned ? 'This member was already banned.' : removeEcho ? 'Member banned and Echo removed.' : removeReply ? 'Member banned and reply removed.' : 'Member banned successfully.',
           uid,
           banned: true,
           echoRemoved: Boolean(result.echoRemoved),
+          replyRemoved: Boolean(result.replyRemoved),
         });
       } else {
         const result = await unbanMember(uid, reason.trim() || undefined);
@@ -115,7 +127,7 @@ export const BanMemberModal: React.FC<Props> = ({ mode, target, source, reportId
   };
 
   const echo = info?.echo ?? null;
-  const reports = echo ? Math.max(echo.reportCount, reportCount ?? 0) : reportCount ?? 0;
+  const reports = echo ? Math.max(echo.reportCount, reportCount ?? 0) : reply ? Math.max(reply.reportCount, reportCount ?? 0) : reportCount ?? 0;
 
   return (
     <Sheet
@@ -133,6 +145,11 @@ export const BanMemberModal: React.FC<Props> = ({ mode, target, source, reportId
           {isBan && echo && !echo.removed && (
             <button onClick={() => submit(true)} disabled={!canSubmit} className="btn btn-danger w-full sm:w-auto">
               Ban Member &amp; Remove Echo
+            </button>
+          )}
+          {isBan && reply && !reply.removed && (
+            <button onClick={() => submit(true)} disabled={!canSubmit} className="btn btn-danger w-full sm:w-auto">
+              Ban Member &amp; Remove Reply
             </button>
           )}
           <button onClick={() => submit(false)} disabled={!canSubmit} className={`btn w-full sm:w-auto ${isBan ? 'btn-danger' : 'btn-primary'}`}>
@@ -154,7 +171,7 @@ export const BanMemberModal: React.FC<Props> = ({ mode, target, source, reportId
           {isBan && (
             <p className="mb-3 rounded-lg border border-danger/40 bg-danger/10 p-3 text-[length:calc(13px_*_var(--fs,1))] text-fg">
               This member will be unable to post, reply, react, match or chat. They can still read and contact support. Nothing
-              they wrote is deleted{echo ? ', and the Echo stays unless you choose to remove it' : ''}.
+              they wrote is deleted{echo ? ', and the Echo stays unless you choose to remove it' : reply ? ', and the reply stays unless you choose to remove it' : ''}.
             </p>
           )}
           <div className="rounded-xl border border-line px-3">
@@ -172,13 +189,28 @@ export const BanMemberModal: React.FC<Props> = ({ mode, target, source, reportId
                 </Row>
               </>
             )}
-            {(echo || reportCount !== undefined) && (
+            {reply && (
+              <>
+                <Row label="Reported reply ID">
+                  <span className="font-mono text-[length:calc(12px_*_var(--fs,1))]">{reply.id}</span>
+                </Row>
+                <Row label="Parent Echo ID">
+                  <span className="font-mono text-[length:calc(12px_*_var(--fs,1))]">{reply.postId}</span>
+                  {reply.parentRemoved && <span className="text-muted"> · this Echo was removed</span>}
+                </Row>
+                <Row label="Reply content">
+                  {reply.removed ? <span className="text-muted">This reply was already removed.</span> : null}
+                  {reply.text ? <span className="block whitespace-pre-wrap">{reply.text}</span> : reply.removed ? null : <span className="text-muted">No text.</span>}
+                </Row>
+              </>
+            )}
+            {(echo || reply || reportCount !== undefined) && (
               <Row label="Reports">
                 {reports} {reports === 1 ? 'report' : 'reports'}
                 {echo && echo.flags > 0 ? ` · ${echo.flags} ${echo.flags === 1 ? 'flag' : 'flags'}` : ''}
-                {echo && echo.reportReasons.length > 0 && (
+                {(echo ?? reply) && (echo ?? reply)!.reportReasons.length > 0 && (
                   <ul className="mt-1 list-disc pl-4 text-muted text-[length:calc(12px_*_var(--fs,1))]">
-                    {echo.reportReasons.map((r, i) => (
+                    {(echo ?? reply)!.reportReasons.map((r, i) => (
                       <li key={i}>{r.replace(/^Unsaid:\s*/, '')}</li>
                     ))}
                   </ul>

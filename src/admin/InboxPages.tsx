@@ -1,10 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Ban, Check, Eye, RotateCcw, Trash2, X } from 'lucide-react';
-import { deleteInboxItem, loadDisplayName, loadReportedEcho, removeUnsaid, setInboxStatus, type ReportedEchoContent } from '../services/adminService.ts';
+import { deleteInboxItem, loadDisplayName, loadReportedEcho, removeReply, removeUnsaid, setInboxStatus, type ReportedEchoContent } from '../services/adminService.ts';
 import type { AdminReport, AdminSuggestion, ReportStatus, SuggestionStatus } from '../services/adminInboxService.ts';
 import { loadSuspensions, type Suspension } from '../services/suspensionService.ts';
-import { deleteUnsaidReply, needsCrisisSupport } from '../services/unsaidService.ts';
+import { needsCrisisSupport } from '../services/unsaidService.ts';
 import { echoReportTarget, type EchoReportTarget } from '../utils/echoReport.ts';
+import { groupReports, isEchoReport, isReplyReport } from '../utils/reportGroups.ts';
 import { ReportedEcho } from './ReportedEcho.tsx';
 import { grantAgeReviewClearance } from '../services/ageReviewService.ts';
 import { getReviewStates, type ReviewState } from '../services/birthdayCorrectionService.ts';
@@ -249,8 +250,7 @@ export function isUrgentReport(r: AdminReport, reportsAboutTarget: number): bool
   return needsCrisisSupport(r.reason);
 }
 
-/** A report filed from the Echoes wall: the target is the Echo's id, never a member. */
-export const isEchoReport = (r: AdminReport): boolean => r.targetType === 'post' && r.reason.startsWith('Unsaid:');
+export { isEchoReport, isReplyReport };
 
 /** What the ban modal is open for. */
 export interface BanModalState {
@@ -296,6 +296,8 @@ export const ReportsPage: React.FC<PageProps<AdminReport> & { onOpenSupport: (ui
     return c;
   }, [items]);
   const visible = items?.filter((r) => r.status === filter) ?? [];
+  // Reports about the same Echo or reply are one case. Each report is still its own document.
+  const groups = useMemo(() => groupReports(visible), [visible.map((r) => r.id).join()]); // eslint-disable-line react-hooks/exhaustive-deps
   // How many reports each user has, so repeat offenders stand out.
   const reportCounts = useMemo(() => {
     const out: Record<string, number> = {};
@@ -307,7 +309,7 @@ export const ReportsPage: React.FC<PageProps<AdminReport> & { onOpenSupport: (ui
   const echoReportCounts = useMemo(() => {
     const out: Record<string, number> = {};
     items?.forEach((r) => {
-      if (isEchoReport(r)) out[r.targetId] = (out[r.targetId] ?? 0) + 1;
+      if (isEchoReport(r) || isReplyReport(r)) out[r.targetId] = (out[r.targetId] ?? 0) + 1;
     });
     return out;
   }, [items]);
@@ -362,7 +364,7 @@ export const ReportsPage: React.FC<PageProps<AdminReport> & { onOpenSupport: (ui
       run: () =>
         run(async () => {
           if (!replyId) await removeUnsaid(postId);
-          else if (!(await deleteUnsaidReply(postId, replyId))) throw new Error('Could not remove the reply');
+          else await removeReply(postId, replyId);
           // Removing an Echo also settles the reports about its replies.
           setEchoes((prev) => {
             const next = { ...prev };
@@ -376,8 +378,11 @@ export const ReportsPage: React.FC<PageProps<AdminReport> & { onOpenSupport: (ui
 
   const openBan = (r: AdminReport, mode: 'ban' | 'unban') => {
     setBanNotice(null);
+    const reply = isReplyReport(r) ? echoReportTarget(r) : null;
     setBanModal(
-      isEchoReport(r)
+      reply?.replyId
+        ? { mode, target: { postId: reply.postId, replyId: reply.replyId }, source: 'reply_report', reportId: r.id, reportCount: echoReportCounts[r.targetId] ?? 1 }
+        : isEchoReport(r)
         ? { mode, target: { echoId: r.targetId }, source: 'echo_report', reportId: r.id, reportCount: echoReportCounts[r.targetId] ?? 1 }
         : { mode, target: { uid: r.targetId }, source: 'user_report', reportId: r.id, reportCount: reportCounts[r.targetId] ?? 1 }
     );
@@ -400,7 +405,8 @@ export const ReportsPage: React.FC<PageProps<AdminReport> & { onOpenSupport: (ui
       },
     });
 
-  const setStatus = (r: AdminReport, to: ReportStatus) => run(() => setInboxStatus('reports', r.id, to));
+  // A case's reports move together, so resolving or dismissing a reply that five members reported settles all five.
+  const setStatus = (reports: AdminReport[], to: ReportStatus) => run(() => Promise.all(reports.map((r) => setInboxStatus('reports', r.id, to))).then(() => undefined));
 
   return (
     <div>
@@ -427,7 +433,9 @@ export const ReportsPage: React.FC<PageProps<AdminReport> & { onOpenSupport: (ui
         <Empty text={EMPTY_REPORTS[filter]} />
       ) : (
         <ul className="space-y-3">
-          {visible.map((r) => {
+          {groups.map((group) => {
+            const r = group.primary;
+            const caseReports = group.reports;
             const urgent = isUrgentReport(r, reportCounts[r.targetId] ?? 0);
             const echo = echoReportTarget(r);
             return (
@@ -445,16 +453,26 @@ export const ReportsPage: React.FC<PageProps<AdminReport> & { onOpenSupport: (ui
                   {suspensions[r.targetId] && (
                     <span className="tag !text-danger !bg-danger/10">Banned{suspensions[r.targetId].source === 'auto-underage' ? ' · auto' : ''}</span>
                   )}
-                  {((isEchoReport(r) ? echoReportCounts : reportCounts)[r.targetId] ?? 0) > 1 && (
+                  {(caseReports.length > 1 || (reportCounts[r.targetId] ?? 0) > 1) && (
                     <span className="text-[length:calc(12px_*_var(--fs,1))] font-medium text-danger">
-                      {(isEchoReport(r) ? echoReportCounts : reportCounts)[r.targetId]} reports
+                      {isEchoReport(r) || isReplyReport(r) ? caseReports.length : reportCounts[r.targetId]} reports
                     </span>
                   )}
                   <span className="text-[length:calc(12px_*_var(--fs,1))] text-subtle" title={absolute(r.createdAt)}>
                     {formatAgo(r.createdAt)} · {absolute(r.createdAt)}
                   </span>
                 </div>
-                <p className="text-[length:calc(15px_*_var(--fs,1))] text-fg">{r.reason.replace(/^Unsaid( reply)?:\s*/, '')}</p>
+                {caseReports.length > 1 ? (
+                  <ul className="text-[length:calc(15px_*_var(--fs,1))] text-fg" aria-label="Reasons given">
+                    {group.reasons.map((reason) => (
+                      <li key={reason.text}>
+                        {reason.text} · {reason.count} {reason.count === 1 ? 'report' : 'reports'}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="text-[length:calc(15px_*_var(--fs,1))] text-fg">{r.reason.replace(/^Unsaid( reply)?:\s*/, '')}</p>
+                )}
                 <p className="text-[length:calc(12px_*_var(--fs,1))] text-subtle mt-1 font-mono break-all">
                   {r.targetType === 'user' ? 'user' : 'id'}: {r.targetId}
                 </p>
@@ -469,22 +487,22 @@ export const ReportsPage: React.FC<PageProps<AdminReport> & { onOpenSupport: (ui
                 {r.targetType === 'user' && isAgeReview(r.reason) && <AgeReviewHelp review={reviews[r.targetId]} onOpenSupport={() => onOpenSupport(r.targetId)} onAllow={() => confirmAllowRetry(r)} />}
                 <div className="flex flex-wrap gap-2 mt-3">
                   {r.status === 'open' && (
-                    <button onClick={() => setStatus(r, 'reviewing')} className="btn btn-secondary btn-sm">
+                    <button onClick={() => setStatus(caseReports, 'reviewing')} className="btn btn-secondary btn-sm">
                       <Eye className="w-4 h-4" /> Start review
                     </button>
                   )}
                   {(r.status === 'open' || r.status === 'reviewing') && (
                     <>
-                      <button onClick={() => setStatus(r, 'resolved')} className="btn btn-secondary btn-sm">
+                      <button onClick={() => setStatus(caseReports, 'resolved')} className="btn btn-secondary btn-sm">
                         <Check className="w-4 h-4" /> Resolve
                       </button>
-                      <button onClick={() => setStatus(r, 'dismissed')} className="btn btn-secondary btn-sm">
+                      <button onClick={() => setStatus(caseReports, 'dismissed')} className="btn btn-secondary btn-sm">
                         <X className="w-4 h-4" /> Dismiss
                       </button>
                     </>
                   )}
                   {(r.status === 'resolved' || r.status === 'dismissed') && (
-                    <button onClick={() => setStatus(r, 'open')} className="btn btn-secondary btn-sm">
+                    <button onClick={() => setStatus(caseReports, 'open')} className="btn btn-secondary btn-sm">
                       <RotateCcw className="w-4 h-4" /> Reopen
                     </button>
                   )}
@@ -499,9 +517,10 @@ export const ReportsPage: React.FC<PageProps<AdminReport> & { onOpenSupport: (ui
                         <Ban className="w-4 h-4" /> Ban Member
                       </button>
                     ))}
-                  {isEchoReport(r) && r.targetId && (
-                    // Removing the Echo is the button on the reported Echo above; banning its author is a separate decision.
-                    <div className="flex flex-wrap gap-2 w-full sm:w-auto sm:pl-2 sm:ml-1 sm:border-l sm:border-line" role="group" aria-label="Moderate this Echo's author">
+                  {(isEchoReport(r) || isReplyReport(r)) && r.targetId && (
+                    // Removing the Echo or reply is the button on the reported content above; banning its author is a separate decision,
+                    // and it works even when the content is already gone. The server finds the author; the report count never bans anyone.
+                    <div className="flex flex-wrap gap-2 w-full sm:w-auto sm:pl-2 sm:ml-1 sm:border-l sm:border-line" role="group" aria-label={isReplyReport(r) ? "Moderate this reply's author" : "Moderate this Echo's author"}>
                       <button onClick={() => openBan(r, 'ban')} className="btn btn-secondary btn-sm !text-danger !border-danger/40">
                         <Ban className="w-4 h-4" /> Ban Member
                       </button>
@@ -510,10 +529,10 @@ export const ReportsPage: React.FC<PageProps<AdminReport> & { onOpenSupport: (ui
                   <button
                     onClick={() =>
                       onConfirm({
-                        title: 'Delete this report?',
-                        message: 'It’s removed for good.',
+                        title: caseReports.length > 1 ? `Delete these ${caseReports.length} reports?` : 'Delete this report?',
+                        message: 'They’re removed for good.',
                         confirmLabel: 'Delete',
-                        run: () => deleteInboxItem('reports', r.id),
+                        run: () => Promise.all(caseReports.map((x) => deleteInboxItem('reports', x.id))).then(() => undefined),
                       })
                     }
                     className="icon-btn w-9 h-9 ml-auto"

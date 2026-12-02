@@ -23,7 +23,7 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { removeEchoForModeration } from './moderationService.ts';
+import { removeEchoForModeration, removeReplyForModeration } from './moderationService.ts';
 import { auth, db } from '../lib/firebase.ts';
 import type { ReportStatus, SuggestionStatus } from './adminInboxService.ts';
 import { isFreshQueueEntry } from './liveMatchService.ts';
@@ -345,4 +345,9 @@ export async function restoreUnsaid(id: string): Promise<void> {
  */
 export async function removeUnsaid(id: string): Promise<void> {
   await removeEchoForModeration(id);
+}
+
+/** Removes an Echo reply through the moderation API, which records its author privately first so a ban stays possible. */
+export async function removeReply(postId: string, replyId: string): Promise<void> {
+  await removeReplyForModeration(postId, replyId);
 }

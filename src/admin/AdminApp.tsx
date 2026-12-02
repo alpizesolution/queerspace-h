@@ -47,6 +47,8 @@ import { BirthdayCorrectionsTab } from './BirthdayCorrectionsTab.tsx';
 import { RoomTab } from './RoomTab.tsx';
 import { SuggestionsPage, ReportsPage } from './InboxPages.tsx';
 import { BanMemberModal } from './BanMemberModal.tsx';
+import { ReportedReplies } from './ReportedReplies.tsx';
+import type { AdminReport } from '../services/adminInboxService.ts';
 import { AdminToasts, SoundToggle, type AdminToast, MAX_TOASTS } from './AdminToasts.tsx';
 import { useAdminInbox } from './useAdminInbox.ts';
 import { adminSoundEnabled, playAdminChime, setAdminSoundEnabled } from '../utils/adminNotify.ts';
@@ -390,7 +392,7 @@ const Dashboard: React.FC = () => {
               </button>
             ))}
           </div>
-          {moderationView === 'birthdays' ? <BirthdayCorrectionsTab onConfirm={setConfirm} onOpenSupport={(uid) => { go('support'); setSupportFocus(uid); }} /> : <ModerationTab onConfirm={setConfirm} />}
+          {moderationView === 'birthdays' ? <BirthdayCorrectionsTab onConfirm={setConfirm} onOpenSupport={(uid) => { go('support'); setSupportFocus(uid); }} /> : <ModerationTab onConfirm={setConfirm} reports={inbox.reports} onGoToReports={() => go('reports')} />}
         </>
       )}
       {tab === 'updates' && <AppUpdatesTab onConfirm={setConfirm} />}
@@ -598,7 +600,7 @@ const Skeleton: React.FC = () => (
 
 // ---------------------------------------------------------------- Moderation
 
-const ModerationTab: React.FC<{ onConfirm: (c: PendingConfirm) => void }> = ({ onConfirm }) => {
+const ModerationTab: React.FC<{ onConfirm: (c: PendingConfirm) => void; reports: AdminReport[] | null | undefined; onGoToReports: () => void }> = ({ onConfirm, reports, onGoToReports }) => {
   const [unsaid, setUnsaid] = useState<AdminUnsaidPost[] | null>(null);
   const [community, setCommunity] = useState<CommunityPost[] | null>(null);
   const [error, setError] = useState(false);
@@ -730,6 +732,8 @@ const ModerationTab: React.FC<{ onConfirm: (c: PendingConfirm) => void }> = ({ o
           </ul>
         )}
       </section>
+
+      <ReportedReplies reports={reports} onConfirm={onConfirm} onGoToReports={onGoToReports} />
 
       <section>
         <h2 className="text-[length:calc(15px_*_var(--fs,1))] font-semibold mb-1">Community</h2>
