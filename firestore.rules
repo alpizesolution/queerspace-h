@@ -898,6 +898,10 @@ service cloud.firestore {
       return /databases/$(database)/documents/unsaid_reply_owners/$(replyId);
     }
 
+    function unsaidMyReplyPath(replyId) {
+      return /databases/$(database)/documents/unsaid_my_replies/$(replyId);
+    }
+
     // A reply id is a Firestore auto id (letters, digits, - and _).
     function validReplyId(id) {
       return id is string && id.matches('^[A-Za-z0-9_-]{8,64}$');
@@ -987,8 +991,7 @@ service cloud.firestore {
         && exists(unsaidReplyPath(postId, request.resource.data.lastReply))
         && !existsAfter(unsaidReplyPath(postId, request.resource.data.lastReply))
         && (isAdmin()
-            || (get(unsaidReplyOwnerPath(request.resource.data.lastReply)).data.authorId == request.auth.uid
-                && !existsAfter(unsaidReplyOwnerPath(request.resource.data.lastReply))));
+            || get(unsaidReplyOwnerPath(request.resource.data.lastReply)).data.authorId == request.auth.uid);
 
       allow delete: if isAuthenticated()
         && (get(unsaidOwnerPath(postId)).data.authorId == request.auth.uid || isAdmin());
@@ -1071,10 +1074,12 @@ service cloud.firestore {
         && request.resource.data.seenReplies <= get(unsaidPath(postId)).data.get('replyCount', 0);
     }
 
-    // Who wrote each reply, private to that member, exactly like unsaid_owners for posts. Not even the post's author can read it,
-    // so a reply can never be traced to a person. Created with its reply, deleted with it.
+    // Who wrote each reply: the moderation record. Created once, in the same batch as the reply, and never readable, changed or
+    // deleted from a browser by anyone (the author, the Echo's author and admins included). Deleting a reply removes the public
+    // text but leaves this record, so a reported reply can always be traced to its author by the server (api/_moderation.js,
+    // Admin SDK) even after the author or a moderator removed it. It holds only { authorId, postId }, never any reply text.
     match /unsaid_reply_owners/{replyId} {
-      allow read: if isAuthenticated() && resource.data.authorId == request.auth.uid;
+      allow read: if false;
 
       allow create: if isAuthenticated()
         && request.resource.data.keys().hasAll(['authorId', 'postId'])
@@ -1085,8 +1090,25 @@ service cloud.firestore {
         && !exists(unsaidReplyOwnerPath(replyId))
         && existsAfter(unsaidReplyPath(request.resource.data.postId, replyId));
 
-      // Only the author can delete it. An admin removes a reply through the moderation API, which records the author in the
-      // admin-only log first, so a browser can never erase the link between a reported reply and the member who wrote it.
+      allow update, delete: if false;
+    }
+
+    // What lets a member see which replies are their own (so only they get a delete control). It is only a convenience pointer:
+    // moderation never relies on it, so the member may delete it. Created with the reply and the owner record above.
+    match /unsaid_my_replies/{replyId} {
+      allow read: if isAuthenticated() && resource.data.authorId == request.auth.uid;
+
+      allow create: if isAuthenticated()
+        && request.resource.data.keys().hasAll(['authorId', 'postId'])
+        && request.resource.data.keys().hasOnly(['authorId', 'postId'])
+        && request.resource.data.authorId == request.auth.uid
+        && request.resource.data.postId is string
+        && validReplyId(replyId)
+        && !exists(unsaidMyReplyPath(replyId))
+        && existsAfter(unsaidReplyPath(request.resource.data.postId, replyId))
+        && getAfter(unsaidReplyOwnerPath(replyId)).data.authorId == request.auth.uid
+        && getAfter(unsaidReplyOwnerPath(replyId)).data.postId == request.resource.data.postId;
+
       allow delete: if isAuthenticated()
         && resource.data.authorId == request.auth.uid
         && !existsAfter(unsaidReplyPath(resource.data.postId, replyId));
@@ -1291,6 +1313,13 @@ service cloud.firestore {
         allow read: if isAdmin();
         allow write: if false;
       }
+    }
+
+    // Reply text kept for a moderator after a reply is removed through moderation. Short-lived (expiresAt): the API stops
+    // serving it once expired, and a Firestore TTL policy on expiresAt deletes it. Admins read it; nobody writes it from a browser.
+    match /moderation_evidence/{replyId} {
+      allow read: if isAdmin();
+      allow write: if false;
     }
 
     // Append-only history of bans, unbans and Echo removals (who, what, why, when). Written by the API only.

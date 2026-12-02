@@ -11,11 +11,13 @@
 // An Echo is anonymous. Its author lives in unsaid_owners/{echoId}; that id is resolved here and returned to the
 // admin who is moderating, never to anyone else.
 import { getAuth } from 'firebase-admin/auth';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { HttpError, authenticate, getAdminApp, rateLimit, requireAdmin, safeId, send, sendError } from './_lib.js';
 
 export const BAN_SOURCES = ['echo_report', 'reply_report', 'user_report', 'admin_user_management', 'manual'];
 export const REASON_MAX = 300;
+/** How long the text of a reply removed through moderation stays available to moderators. */
+export const EVIDENCE_DAYS = 90;
 /** Neutral wording stored where the member can read it. The moderator's own reason is never put there. */
 export const MEMBER_FACING_REASON = 'Restricted by the QueerSpace team';
 
@@ -43,9 +45,10 @@ export async function resolveEchoAuthor(db, echoId, tx = null) {
 }
 
 /**
- * The author of an Echo reply. The owner record (unsaid_reply_owners/{replyId}: { authorId, postId }) is the source of truth;
- * if a reply was already removed through moderation its author was copied to the admin-only log first, so a removed reply can
- * still be acted on. The record must belong to the Echo the moderator is looking at, so a reply id can't be paired with another Echo.
+ * The author of an Echo reply. The owner record (unsaid_reply_owners/{replyId}: { authorId, postId }) is the source of truth.
+ * It is created with the reply and no browser can read, change or delete it, so it outlives the reply, whether the author or a
+ * moderator removed it. (Replies removed through moderation before it was kept were logged instead; that log is the fallback.)
+ * The record must belong to the Echo the moderator is looking at, so a reply id can't be paired with another Echo.
  */
 export async function resolveReplyAuthor(db, postId, replyId, tx = null) {
   const ownerRef = db.doc(`unsaid_reply_owners/${replyId}`);
@@ -97,14 +100,14 @@ async function lookup(db, adminUid, body) {
   if (replyTarget) {
     const { postId, replyId } = replyTarget;
     targetUid = await resolveReplyAuthor(db, postId, replyId);
-    const [live, parent, reports, removedLog] = await Promise.all([
+    const [live, parent, reports, evidence] = await Promise.all([
       db.doc(`unsaid/${postId}/replies/${replyId}`).get(),
       db.doc(`unsaid/${postId}`).get(),
       db.collection('reports').where('targetId', '==', `${postId}/${replyId}`).limit(100).get(),
-      db.collection('moderation_log').where('relatedReplyId', '==', replyId).where('action', '==', 'remove_reply').limit(1).get(),
+      db.doc(`moderation_evidence/${replyId}`).get(),
     ]);
-    // A removed reply's text was kept in the admin-only log at the moment it was removed, for exactly this purpose.
-    const kept = removedLog.empty ? null : removedLog.docs[0].data().replyText ?? null;
+    // The text of a reply removed through moderation is kept briefly, apart from the audit log, and never once it has expired.
+    const kept = evidence.exists && evidence.data().postId === postId && (toMillis(evidence.data().expiresAt) ?? 0) > Date.now() ? String(evidence.data().text ?? '') : null;
     reply = {
       id: replyId,
       postId,
@@ -241,19 +244,30 @@ async function prepareReplyRemoval(db, tx, { postId, replyId }) {
   return { postId, replyId, replyExists: reply.exists, replyText: reply.exists ? String(reply.data().text ?? '').slice(0, 1000) : null, parentExists: parent.exists };
 }
 
-/** Writes the author and the reply's text to the log, then deletes the reply and its owner record. Nothing is banned here. */
+/**
+ * Removes a reply's public content and records that it happened. The owner record is NOT deleted: it is what lets a moderator
+ * find the author later. The text is kept only in moderation_evidence, which expires; the audit log holds no reply text.
+ * Nothing is banned here.
+ */
 function applyReplyRemoval(tx, db, { postId, replyId, replyExists, replyText, parentExists }, authorId, adminUid, reason, source, reportId) {
   // Already removed (a repeat click, or a second ban): there is nothing to remove, nothing new to log, and the owner record
   // (if any is left) is not touched, so the author stays reachable.
   if (!replyExists) return;
   if (authorId) {
-    tx.set(
-      db.collection('moderation_log').doc(),
-      logEntry('remove_reply', authorId, adminUid, reason || 'Reply removed', source, postId, reportId, { relatedReplyId: replyId, replyText })
-    );
+    tx.set(db.collection('moderation_log').doc(), logEntry('remove_reply', authorId, adminUid, reason || 'Reply removed', source, postId, reportId, { relatedReplyId: replyId }));
+  }
+  if (replyText !== null) {
+    tx.set(db.doc(`moderation_evidence/${replyId}`), {
+      postId,
+      text: replyText,
+      removedBy: adminUid,
+      removedAt: FieldValue.serverTimestamp(),
+      expiresAt: Timestamp.fromMillis(Date.now() + EVIDENCE_DAYS * 24 * 60 * 60 * 1000),
+    });
   }
   tx.delete(db.doc(`unsaid/${postId}/replies/${replyId}`));
-  tx.delete(db.doc(`unsaid_reply_owners/${replyId}`));
+  // Only the member's own convenience pointer goes; the owner record stays.
+  tx.delete(db.doc(`unsaid_my_replies/${replyId}`));
   if (parentExists) tx.update(db.doc(`unsaid/${postId}`), { replyCount: FieldValue.increment(-1), lastReply: replyId });
 }
 

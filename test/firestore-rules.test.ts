@@ -1117,6 +1117,7 @@ const replyBatch = (uid: string, postId: string, replyId: string, text = 'You ca
   const b = fs.batch();
   b.set(fs.doc(`unsaid/${postId}/replies/${replyId}`), { text, createdAt: firebase.firestore.FieldValue.serverTimestamp() });
   b.set(fs.doc(`unsaid_reply_owners/${replyId}`), { authorId: uid, postId });
+  b.set(fs.doc(`unsaid_my_replies/${replyId}`), { authorId: uid, postId });
   b.update(fs.doc(`unsaid/${postId}`), { replyCount: firebase.firestore.FieldValue.increment(1), lastReply: replyId });
   b.set(fs.doc(`rate_limits/${uid}`), { unsaidReply: now() }, { merge: true });
   return { fs, batch: b };
@@ -1126,7 +1127,8 @@ const replyAsFull = (uid: string, postId: string, replyId: string, text?: string
 const deleteReplyBatch = (ctxDb: any, postId: string, replyId: string) => {
   const b = ctxDb.batch();
   b.delete(ctxDb.doc(`unsaid/${postId}/replies/${replyId}`));
-  b.delete(ctxDb.doc(`unsaid_reply_owners/${replyId}`));
+  // The member's own pointer goes with the reply. The moderation owner record is never deleted from a browser.
+  b.delete(ctxDb.doc(`unsaid_my_replies/${replyId}`));
   b.update(ctxDb.doc(`unsaid/${postId}`), { replyCount: firebase.firestore.FieldValue.increment(-1), lastReply: replyId });
   return b;
 };
@@ -1138,6 +1140,7 @@ async function seedReply(postId: string, replyId: string, author: string) {
     const post = await fs.doc(`unsaid/${postId}`).get();
     await fs.doc(`unsaid/${postId}/replies/${replyId}`).set({ text: 'seeded reply', createdAt: new Date() });
     await fs.doc(`unsaid_reply_owners/${replyId}`).set({ authorId: author, postId });
+    await fs.doc(`unsaid_my_replies/${replyId}`).set({ authorId: author, postId });
     await fs.doc(`unsaid/${postId}`).update({ replyCount: (post.data()!?.replyCount ?? 0) + 1 });
   });
 }
@@ -1305,12 +1308,17 @@ test('EC-06: a reply\'s author stays private, and an author can mark the replies
   await seedReply('d1', 'reply-carol-0001', 'carol');
   const alice = testEnv.authenticatedContext('alice').firestore();
   const bob = testEnv.authenticatedContext('bob').firestore();
-  // Only a reply's own writer can read its owner record: not another member, and not the post's author.
-  await assertSucceeds(bob.doc('unsaid_reply_owners/reply-bob-00001').get());
+  // Nobody can read the owner record (the moderation record), not even the reply's own writer. The writer sees which replies
+  // are theirs through their own pointer, which no one else can read.
+  await assertFails(bob.doc('unsaid_reply_owners/reply-bob-00001').get());
   await assertFails(alice.doc('unsaid_reply_owners/reply-bob-00001').get());
   await assertFails(testEnv.authenticatedContext('erin').firestore().collection('unsaid_reply_owners').get());
-  await assertFails(alice.collection('unsaid_reply_owners').where('postId', '==', 'd1').get());
-  await assertSucceeds(bob.collection('unsaid_reply_owners').where('authorId', '==', 'bob').where('postId', '==', 'd1').get());
+  await assertFails(bob.collection('unsaid_reply_owners').where('authorId', '==', 'bob').where('postId', '==', 'd1').get());
+  await assertSucceeds(bob.doc('unsaid_my_replies/reply-bob-00001').get());
+  await assertFails(alice.doc('unsaid_my_replies/reply-bob-00001').get());
+  await assertFails(testEnv.authenticatedContext('erin').firestore().collection('unsaid_my_replies').get());
+  await assertFails(alice.collection('unsaid_my_replies').where('postId', '==', 'd1').get());
+  await assertSucceeds(bob.collection('unsaid_my_replies').where('authorId', '==', 'bob').where('postId', '==', 'd1').get());
   // Nobody can claim an existing reply.
   await assertFails(testEnv.authenticatedContext('erin').firestore().doc('unsaid_reply_owners/reply-bob-00001').set({ authorId: 'erin', postId: 'd1' }));
 
@@ -1521,7 +1529,7 @@ test('EN-08: deleted Echoes and replies: nothing can be recorded for them, and w
   // The second reply is deleted before the author's device records it.
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
     await ctx.firestore().doc('unsaid/g1/replies/reply-bob-gone002').delete();
-    await ctx.firestore().doc('unsaid_reply_owners/reply-bob-gone002').delete();
+    await ctx.firestore().doc('unsaid_my_replies/reply-bob-gone002').delete();
   });
   await assertFails(notifyAs('alice', 'reply_reply-bob-gone002', { type: 'reply', postId: 'g1', kind: 'daydreams', replyId: 'reply-bob-gone002', preview: 'x', eventAt: t2 }));
   // The Echo itself is deleted: the earlier notification is still the author's to read, and no new one can be made.
@@ -3314,7 +3322,7 @@ test('BAN-07: the author of a reply stays private from everyone but the server, 
   // The public reply carries no author.
   const reply = await assertSucceeds(testEnv.authenticatedContext('erin').firestore().doc('unsaid/r1/replies/reply-bob-00001').get());
   assert.equal(JSON.stringify(reply.data()).includes('bob'), false);
-  // An admin's browser can no longer delete the owner record (moderation goes through the API, which logs the author first).
+  // An admin's browser can not delete the owner record (it is permanent; moderation reads it on the server).
   await assertFails(admin.doc('unsaid_reply_owners/reply-bob-00001').delete());
   await assertFails(deleteReplyBatch(admin, 'r1', 'reply-bob-00001').commit());
   let ownerExists = false;
@@ -3324,6 +3332,102 @@ test('BAN-07: the author of a reply stays private from everyone but the server, 
   assert.equal(ownerExists, true);
   // Neither can the moderation records be touched from a browser.
   await assertFails(admin.doc('moderation_log/x1').set({ action: 'remove_reply' }));
+});
+
+test('RPL-R1: writing a reply stores the public text and, privately, who wrote it: the moderation record and the member pointer', async () => {
+  await seedEcho('o1', 'alice', 'advice');
+  await assertSucceeds(replyAsFull('bob', 'o1', 'reply-bob-00001', 'a kind reply'));
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const fs = ctx.firestore();
+    assert.deepEqual((await fs.doc('unsaid_reply_owners/reply-bob-00001').get()).data(), { authorId: 'bob', postId: 'o1' });
+    assert.deepEqual((await fs.doc('unsaid_my_replies/reply-bob-00001').get()).data(), { authorId: 'bob', postId: 'o1' });
+    // The moderation record holds no reply text.
+    assert.equal(JSON.stringify((await fs.doc('unsaid_reply_owners/reply-bob-00001').get()).data()).includes('kind reply'), false);
+  });
+});
+
+test('RPL-R2: deleting a reply removes the public text at once, but the moderation owner record survives', async () => {
+  await seedEcho('o2', 'alice', 'advice');
+  await assertSucceeds(replyAsFull('bob', 'o2', 'reply-bob-00002', 'to be deleted'));
+  const bob = testEnv.authenticatedContext('bob').firestore();
+  await assertSucceeds(deleteReplyBatch(bob, 'o2', 'reply-bob-00002').commit());
+  // The public reply is gone for every member, the counter followed, and the member pointer is gone.
+  assert.equal((await assertSucceeds(testEnv.authenticatedContext('erin').firestore().doc('unsaid/o2/replies/reply-bob-00002').get())).exists, false);
+  assert.equal((await assertSucceeds(testEnv.authenticatedContext('erin').firestore().doc('unsaid/o2').get())).data()!.replyCount, 0);
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const fs = ctx.firestore();
+    assert.equal((await fs.doc('unsaid_my_replies/reply-bob-00002').get()).exists, false);
+    // ...and the moderation record is still there, with the same author and Echo.
+    assert.deepEqual((await fs.doc('unsaid_reply_owners/reply-bob-00002').get()).data(), { authorId: 'bob', postId: 'o2' });
+  });
+});
+
+test('RPL-R3: the author can not read, change or delete the moderation owner record, before or after deleting the reply', async () => {
+  await seedEcho('o3', 'alice', 'advice');
+  await assertSucceeds(replyAsFull('bob', 'o3', 'reply-bob-00003'));
+  const bob = testEnv.authenticatedContext('bob').firestore();
+  const owner = bob.doc('unsaid_reply_owners/reply-bob-00003');
+  const attempts = async () => {
+    await assertFails(owner.get());
+    await assertFails(bob.collection('unsaid_reply_owners').where('authorId', '==', 'bob').get());
+    await assertFails(owner.update({ authorId: 'erin' }));
+    await assertFails(owner.update({ postId: 'elsewhere1' }));
+    await assertFails(owner.set({ authorId: 'erin', postId: 'o3' }));
+    await assertFails(owner.delete());
+  };
+  await attempts();
+  // Deleting the reply with the owner record in the same batch (what an older client did) is refused as a whole.
+  const old = bob.batch();
+  old.delete(bob.doc('unsaid/o3/replies/reply-bob-00003'));
+  old.delete(owner);
+  old.update(bob.doc('unsaid/o3'), { replyCount: firebase.firestore.FieldValue.increment(-1), lastReply: 'reply-bob-00003' });
+  await assertFails(old.commit());
+  assert.equal((await assertSucceeds(bob.doc('unsaid/o3/replies/reply-bob-00003').get())).exists, true, 'the refused batch changed nothing');
+  await assertSucceeds(deleteReplyBatch(bob, 'o3', 'reply-bob-00003').commit());
+  await attempts();
+  // A deleted reply id can not be reused to write a fresh owner record over the old one.
+  await assertFails(replyAsFull('bob', 'o3', 'reply-bob-00003'));
+});
+
+test('RPL-R4: another member, the Echo author and an admin can not read, change or delete a reply owner record or pointer', async () => {
+  await seedAdmin();
+  await seedEcho('o4', 'alice', 'advice');
+  await assertSucceeds(replyAsFull('bob', 'o4', 'reply-bob-00004'));
+  await assertSucceeds(deleteReplyBatch(testEnv.authenticatedContext('bob').firestore(), 'o4', 'reply-bob-00004').commit());
+  for (const who of [testEnv.authenticatedContext('alice').firestore(), testEnv.authenticatedContext('erin').firestore(), adminDb()]) {
+    await assertFails(who.doc('unsaid_reply_owners/reply-bob-00004').get());
+    await assertFails(who.collection('unsaid_reply_owners').get());
+    await assertFails(who.doc('unsaid_reply_owners/reply-bob-00004').update({ authorId: 'erin' }));
+    await assertFails(who.doc('unsaid_reply_owners/reply-bob-00004').delete());
+    await assertFails(who.collection('unsaid_my_replies').where('postId', '==', 'o4').get());
+  }
+});
+
+test('RPL-R5: the browser can not choose who a reply belongs to, or which Echo: a substituted uid or a wrong parent Echo is refused', async () => {
+  await seedEcho('o5', 'alice', 'advice');
+  await seedEcho('o6', 'alice', 'advice');
+  const forgedOwner = replyBatch('bob', 'o5', 'reply-bob-00005');
+  forgedOwner.batch.set(forgedOwner.fs.doc('unsaid_reply_owners/reply-bob-00005'), { authorId: 'erin', postId: 'o5' });
+  await assertFails(forgedOwner.batch.commit());
+  const forgedPointer = replyBatch('bob', 'o5', 'reply-bob-00005');
+  forgedPointer.batch.set(forgedPointer.fs.doc('unsaid_my_replies/reply-bob-00005'), { authorId: 'erin', postId: 'o5' });
+  await assertFails(forgedPointer.batch.commit());
+  // An owner record that names a different Echo than the one the reply is written under.
+  const wrongOwnerEcho = replyBatch('bob', 'o5', 'reply-bob-00005');
+  wrongOwnerEcho.batch.set(wrongOwnerEcho.fs.doc('unsaid_reply_owners/reply-bob-00005'), { authorId: 'bob', postId: 'o6' });
+  await assertFails(wrongOwnerEcho.batch.commit());
+  // A pointer that disagrees with the owner record.
+  const wrongPointerEcho = replyBatch('bob', 'o5', 'reply-bob-00005');
+  wrongPointerEcho.batch.set(wrongPointerEcho.fs.doc('unsaid_my_replies/reply-bob-00005'), { authorId: 'bob', postId: 'o6' });
+  await assertFails(wrongPointerEcho.batch.commit());
+  // Extra fields (such as reply text) are refused too.
+  const extra = replyBatch('bob', 'o5', 'reply-bob-00005');
+  extra.batch.set(extra.fs.doc('unsaid_reply_owners/reply-bob-00005'), { authorId: 'bob', postId: 'o5', text: 'kept text' });
+  await assertFails(extra.batch.commit());
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    assert.equal((await ctx.firestore().doc('unsaid_reply_owners/reply-bob-00005').get()).exists, false, 'nothing from the refused attempts was written');
+  });
+  await assertSucceeds(replyAsFull('bob', 'o5', 'reply-bob-00005'));
 });
 
 test('GIF-01: no client can create, change, read or delete a GIF message; only the Signals API can', async () => {
