@@ -364,8 +364,9 @@ export async function deleteUnsaid(postId: string): Promise<boolean> {
 //
 // Need Advice, Random Thoughts, Little Wins, Gratitude and Daydreams take replies; Confession, Vent and Unsent Letters do not
 // (utils/echoKinds.ts, and firestore.rules refuses a reply to anything else). Like posts, replies are anonymous: the public
-// document is just text and a time, and who wrote it lives in `unsaid_reply_owners/{replyId}`, which only that member (and no
-// one else, not even the post's author) can read.
+// document is just text and a time. Who wrote it lives in `unsaid_reply_owners/{replyId}`, a moderation record that no browser
+// can read, change or delete (so it survives the reply being deleted, by its author or a moderator). A separate pointer,
+// `unsaid_my_replies/{replyId}`, only lets the author see which replies are theirs.
 
 /** The public shape of a reply. No author, no owner id. */
 export interface UnsaidReply {
@@ -421,7 +422,7 @@ export async function loadMyReplyIds(postId: string): Promise<string[]> {
   try {
     const uid = await currentUid();
     if (!uid) return [];
-    const snap = await getDocs(query(collection(db, 'unsaid_reply_owners'), where('authorId', '==', uid), where('postId', '==', postId)));
+    const snap = await getDocs(query(collection(db, 'unsaid_my_replies'), where('authorId', '==', uid), where('postId', '==', postId)));
     return snap.docs.map((d) => d.id);
   } catch {
     return [];
@@ -431,7 +432,7 @@ export async function loadMyReplyIds(postId: string): Promise<string[]> {
 export type UnsaidReplyResult = { ok: true; id: string } | { ok: false; reason: 'not-allowed' | 'too-fast' | 'invalid' | 'failed' };
 
 /**
- * Sends a reply. One batch: the reply, its private owner record, the post's counter (+1, with the reply's id so the rules can
+ * Sends a reply. One batch: the reply, its private owner record (for moderation), the member's own pointer, the post's counter (+1, with the reply's id so the rules can
  * check the two belong together) and the member's slow-mode stamp. A category that does not take replies is refused here
  * and, if anyone tried anyway, by firestore.rules.
  */
@@ -447,6 +448,7 @@ export async function replyToUnsaid(post: { id: string; kind: UnsaidKind }, text
     const batch = writeBatch(db);
     batch.set(replyRef, { text: checked.text, createdAt: serverTimestamp() });
     batch.set(doc(db, 'unsaid_reply_owners', replyRef.id), { authorId: uid, postId: post.id });
+    batch.set(doc(db, 'unsaid_my_replies', replyRef.id), { authorId: uid, postId: post.id });
     batch.update(doc(db, 'unsaid', post.id), { replyCount: increment(1), lastReply: replyRef.id });
     batch.set(doc(db, 'rate_limits', uid), { unsaidReply: serverTimestamp() }, { merge: true });
     await batch.commit();
@@ -457,13 +459,16 @@ export async function replyToUnsaid(post: { id: string; kind: UnsaidKind }, text
   }
 }
 
-/** Deletes a reply: the member's own, or any one for a moderator. Takes its owner record and one off the post's counter with it. */
+/**
+ * Deletes a reply the member wrote: the public text goes at once, with the member's own pointer and one off the post's counter.
+ * The owner record is deliberately left, so a moderator can still find the author of a reply that was reported and then deleted.
+ */
 export async function deleteUnsaidReply(postId: string, replyId: string): Promise<boolean> {
   if (!db) return false;
   try {
     const batch = writeBatch(db);
     batch.delete(doc(db, 'unsaid', postId, 'replies', replyId));
-    batch.delete(doc(db, 'unsaid_reply_owners', replyId));
+    batch.delete(doc(db, 'unsaid_my_replies', replyId));
     batch.update(doc(db, 'unsaid', postId), { replyCount: increment(-1), lastReply: replyId });
     await batch.commit();
     return true;

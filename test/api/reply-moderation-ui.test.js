@@ -65,11 +65,29 @@ test('the server never takes the member from the browser for a reply, and never 
   assert.match(api, /unsaid_reply_owners\/\$\{replyId\}/);
   // The reply author appears in responses only after requireAdmin ran (handleModeration is the single entry point).
   assert.match(api, /await requireAdmin\(db, decoded\);\s*\n\s*const action/);
-  assert.match(rules, /match \/unsaid_reply_owners\/\{replyId\} \{\s*allow read: if isAuthenticated\(\) && resource\.data\.authorId == request\.auth\.uid;/);
-  // An admin's browser can no longer delete an owner record.
-  const section = rules.slice(rules.indexOf('match /unsaid_reply_owners/{replyId}'));
-  const del = section.slice(section.indexOf('allow delete'), section.indexOf('allow update'));
-  assert.doesNotMatch(del, /isAdmin\(\)/);
+  // The owner record is the permanent moderation record: nobody reads, updates or deletes it from a browser (the Admin SDK does).
+  const section = rules.slice(rules.indexOf('match /unsaid_reply_owners/{replyId}'), rules.indexOf('match /unsaid_my_replies/{replyId}'));
+  assert.match(section, /allow read: if false;/);
+  assert.match(section, /allow update, delete: if false;/);
+  assert.doesNotMatch(section, /isAdmin\(\)/);
+  // The member only reads and deletes their own convenience pointer; it is never what moderation relies on.
+  const mine = rules.slice(rules.indexOf('match /unsaid_my_replies/{replyId}'), rules.indexOf('ECHO NOTIFICATIONS'));
+  assert.match(mine, /allow read: if isAuthenticated\(\) && resource\.data\.authorId == request\.auth\.uid;/);
+  assert.doesNotMatch(api, /unsaid_my_replies.*authorId/);
+});
+
+test('deleting a reply never touches the owner record from the browser, and the API keeps it too', () => {
+  const service = read('src/services/unsaidService.ts');
+  const remove = service.slice(service.indexOf('export async function deleteUnsaidReply'), service.indexOf('/** Reports a reply'));
+  assert.doesNotMatch(remove, /unsaid_reply_owners/);
+  assert.match(remove, /unsaid_my_replies/);
+  // Admin removal in the API deletes the reply and the member pointer, never the owner record.
+  const apply = api.slice(api.indexOf('function applyReplyRemoval'), api.indexOf('/** Removes an Echo reply for moderation.'));
+  assert.doesNotMatch(apply, /tx\.delete\(db\.doc\(`unsaid_reply_owners/);
+  // The reply text goes to the expiring evidence record only, never to the audit log.
+  assert.match(apply, /moderation_evidence/);
+  assert.match(apply, /expiresAt/);
+  assert.doesNotMatch(apply, /logEntry\([^)]*replyText/);
 });
 
 test('the existing parent-Echo ban flow is intact', () => {
