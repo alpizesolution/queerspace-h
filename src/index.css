@@ -553,6 +553,29 @@ html:not(.bmc-widget-visible) div:has(> #bmc-iframe) {
 /* ============================================================================================================================
    ATLAS: a shared map of memories. Stars are individual memories; the map itself is darkened to sit in the app's night sky.
    ============================================================================================================================ */
+/* The calm stand-in for the map while ATLAS is switched off (utils/atlasAvailability.ts, components/AtlasOffline.tsx). */
+.atlas-offline {
+  background:
+    radial-gradient(ellipse 70% 55% at 50% 42%, rgb(142 84 126 / 0.28), transparent 70%),
+    radial-gradient(ellipse 50% 40% at 82% 85%, rgb(200 181 230 / 0.10), transparent 70%),
+    radial-gradient(ellipse 45% 35% at 12% 20%, rgb(224 123 184 / 0.09), transparent 70%),
+    linear-gradient(180deg, #170e1d 0%, #120b17 100%);
+}
+.atlas-offline-glow {
+  position: absolute; left: 50%; top: 44%; width: min(520px, 90%); aspect-ratio: 1; transform: translate(-50%, -50%);
+  border-radius: 9999px; background: radial-gradient(circle, rgb(224 123 184 / 0.16), rgb(142 84 126 / 0.08) 45%, transparent 70%);
+  filter: blur(8px); animation: atlas-offline-breathe 9s ease-in-out infinite; pointer-events: none;
+}
+.atlas-offline-star {
+  position: absolute; border-radius: 9999px; background: var(--color-lavender); opacity: 0.25;
+  box-shadow: 0 0 6px 1px rgb(200 181 230 / 0.45); animation: atlas-offline-twinkle 4.5s ease-in-out infinite;
+}
+@keyframes atlas-offline-twinkle { 0%, 100% { opacity: 0.18; transform: scale(1); } 50% { opacity: 0.85; transform: scale(1.35); } }
+@keyframes atlas-offline-breathe { 0%, 100% { opacity: 0.75; transform: translate(-50%, -50%) scale(1); } 50% { opacity: 1; transform: translate(-50%, -50%) scale(1.06); } }
+@media (prefers-reduced-motion: reduce) {
+  .atlas-offline-star { animation: none; opacity: 0.5; }
+  .atlas-offline-glow { animation: none; }
+}
 .atlas-map.leaflet-container { background: #0f0a16; font-family: inherit; outline: none; }
 /* Leaflet's panes and controls use z-index up to 1000. Containing them here keeps every map label, marker, control and credit BELOW the memory card (z-900, a sibling), never over it. */
 .atlas-map.leaflet-container { isolation: isolate; z-index: 0; }

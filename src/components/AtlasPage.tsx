@@ -11,6 +11,8 @@ import { FloatingAddButton } from './FloatingAddButton.tsx';
 import { deleteMemory, forgetMemoryPhoto, listMemories, updateMemory } from '../services/atlasService.ts';
 import { atlasProblemText, groupByPlace, normalizeBounds, type AtlasFailure, type AtlasMemory, type MapBounds, type PlaceGroup } from '../utils/atlas.ts';
 import { tileConfig } from '../utils/atlasConfig.ts';
+import { MAP_TEMPORARILY_UNAVAILABLE } from '../utils/atlasAvailability.ts';
+import { AtlasOffline } from './AtlasOffline.tsx';
 
 type Scope = 'community' | 'mine';
 type Status = 'loading' | 'ready' | 'error' | 'denied';
@@ -39,7 +41,7 @@ const RECENT_STALE_MS = 60_000;
  * memories is done by exploring the map and tapping stars; Recent Memories is an optional, collapsed-by-default shortcut. Who may see
  * what is decided by the server, never here.
  */
-export const AtlasPage: React.FC<{ memberName?: string }> = ({ memberName }) => {
+export const AtlasMapPage: React.FC<{ memberName?: string }> = ({ memberName }) => {
   const isDesk = useIsDesk();
   const tiles = useMemo(() => tileConfig(), []);
   const [scope, setScope] = useState<Scope>('community');
@@ -274,5 +276,27 @@ export const AtlasPage: React.FC<{ memberName?: string }> = ({ memberName }) => 
     </div>
   );
 };
+
+/**
+ * The page while the map is switched off (utils/atlasAvailability.ts): the same heading and the same box the map fills, with the calm notice
+ * inside it. Nothing here touches the map, its tiles, or the memories, and the controls that need the map (the Community / My memories
+ * tabs, New memory, Recent Memories) are not shown.
+ */
+const AtlasOfflinePage: React.FC = () => (
+  <div className="mx-auto flex h-[calc(100dvh-var(--header-h)-var(--tabbar-h-steady))] w-full max-w-[96rem] flex-col px-3 pb-3 pt-2 sm:px-6 sm:pt-4 desk:h-[calc(100dvh-var(--header-h)-1rem)] desk:pb-4">
+    <div className="mb-2 flex shrink-0 items-start justify-between gap-3">
+      <PageHeading title="ATLAS" tagline="Every place has a story. Every story leaves a mark." />
+    </div>
+    <div className="grid min-h-0 flex-1 grid-rows-[minmax(0,1fr)] gap-4">
+      <div className="atlas-stage relative h-full min-h-[240px] overflow-hidden rounded-3xl border border-line bg-surface" style={{ isolation: 'isolate' }}>
+        <AtlasOffline />
+      </div>
+    </div>
+  </div>
+);
+
+/** ATLAS: the map, or (while MAP_TEMPORARILY_UNAVAILABLE is true) the offline notice. The map page is not mounted at all in that case. */
+export const AtlasPage: React.FC<{ memberName?: string }> = ({ memberName }) =>
+  MAP_TEMPORARILY_UNAVAILABLE ? <AtlasOfflinePage /> : <AtlasMapPage memberName={memberName} />;
 
 export default AtlasPage;
