@@ -18,7 +18,9 @@ service cloud.firestore {
     function hasNoPrivilegedFields() {
       return !('role' in request.resource.data) &&
              !('isAdmin' in request.resource.data) &&
-             !('isModerator' in request.resource.data);
+             !('isModerator' in request.resource.data) &&
+             !('banned' in request.resource.data) &&
+             !('banSource' in request.resource.data);
     }
 
     // Validates that a conversation has exactly 2 distinct UIDs, including request.auth.uid
@@ -567,6 +569,7 @@ service cloud.firestore {
         allow read: if isOwner(userId);
         allow create: if isOwner(userId)
           && isEligibleMember(request.auth.uid)
+          && !isSuspended()
           && request.resource.data.keys().hasOnly(['type', 'createdAt'])
           && request.resource.data.type in ['heart', 'laugh', 'hug', 'fire', 'cry']
           && request.resource.data.createdAt == request.time
@@ -634,7 +637,7 @@ service cloud.firestore {
       // Appreciation is Stardust (stardustCount and the stardust/{uid} docs), written only by /api/stardust with the Admin SDK.
       // No client update may touch stardustCount: every rule below moves exactly one named counter (counterMoves).
       // Reply: +1, written in the same batch as the reply (checked on the reply doc).
-      allow update: if isAuthenticated() && isEligibleMember(request.auth.uid) && counterMoves('replyCount', 1) && slowMode('communityReply', 5);
+      allow update: if isAuthenticated() && isEligibleMember(request.auth.uid) && !isSuspended() && counterMoves('replyCount', 1) && slowMode('communityReply', 5);
       // Admin removing a reply: -1.
       allow update: if isAdmin() && counterMoves('replyCount', -1);
 
@@ -895,6 +898,10 @@ service cloud.firestore {
       return /databases/$(database)/documents/unsaid_reply_owners/$(replyId);
     }
 
+    function unsaidMyReplyPath(replyId) {
+      return /databases/$(database)/documents/unsaid_my_replies/$(replyId);
+    }
+
     // A reply id is a Firestore auto id (letters, digits, - and _).
     function validReplyId(id) {
       return id is string && id.matches('^[A-Za-z0-9_-]{8,64}$');
@@ -939,6 +946,7 @@ service cloud.firestore {
       // Counters added after launch (felt, strong, proud, cry) start missing and count from 0.
       allow update: if isAuthenticated()
         && isEligibleMember(request.auth.uid)
+        && !isSuspended()
         && (bumpsOnly('hugs') || bumpsOnly('same') || bumpsOnly('felt') || bumpsOnly('strong') || bumpsOnly('proud')
             || bumpsOnly('cry'))
         && !exists(/databases/$(database)/documents/unsaid/$(postId)/reactions/$(request.auth.uid))
@@ -948,6 +956,7 @@ service cloud.firestore {
       // A flag: +1 on 'flags' alongside a new flags/{uid} doc.
       allow update: if isAuthenticated()
         && isEligibleMember(request.auth.uid)
+        && !isSuspended()
         && bumpsOnly('flags')
         && !exists(/databases/$(database)/documents/unsaid/$(postId)/flags/$(request.auth.uid))
         && existsAfter(/databases/$(database)/documents/unsaid/$(postId)/flags/$(request.auth.uid));
@@ -982,8 +991,7 @@ service cloud.firestore {
         && exists(unsaidReplyPath(postId, request.resource.data.lastReply))
         && !existsAfter(unsaidReplyPath(postId, request.resource.data.lastReply))
         && (isAdmin()
-            || (get(unsaidReplyOwnerPath(request.resource.data.lastReply)).data.authorId == request.auth.uid
-                && !existsAfter(unsaidReplyOwnerPath(request.resource.data.lastReply))));
+            || get(unsaidReplyOwnerPath(request.resource.data.lastReply)).data.authorId == request.auth.uid);
 
       allow delete: if isAuthenticated()
         && (get(unsaidOwnerPath(postId)).data.authorId == request.auth.uid || isAdmin());
@@ -1019,6 +1027,7 @@ service cloud.firestore {
         allow read: if isOwner(userId);
         allow create: if isOwner(userId)
           && isEligibleMember(request.auth.uid)
+          && !isSuspended()
           && request.resource.data.keys().hasOnly(['type', 'createdAt'])
           && request.resource.data.type in ['hugs', 'same', 'felt', 'strong', 'proud', 'cry']
           && request.resource.data.createdAt == request.time
@@ -1065,10 +1074,12 @@ service cloud.firestore {
         && request.resource.data.seenReplies <= get(unsaidPath(postId)).data.get('replyCount', 0);
     }
 
-    // Who wrote each reply, private to that member, exactly like unsaid_owners for posts. Not even the post's author can read it,
-    // so a reply can never be traced to a person. Created with its reply, deleted with it.
+    // Who wrote each reply: the moderation record. Created once, in the same batch as the reply, and never readable, changed or
+    // deleted from a browser by anyone (the author, the Echo's author and admins included). Deleting a reply removes the public
+    // text but leaves this record, so a reported reply can always be traced to its author by the server (api/_moderation.js,
+    // Admin SDK) even after the author or a moderator removed it. It holds only { authorId, postId }, never any reply text.
     match /unsaid_reply_owners/{replyId} {
-      allow read: if isAuthenticated() && resource.data.authorId == request.auth.uid;
+      allow read: if false;
 
       allow create: if isAuthenticated()
         && request.resource.data.keys().hasAll(['authorId', 'postId'])
@@ -1079,9 +1090,27 @@ service cloud.firestore {
         && !exists(unsaidReplyOwnerPath(replyId))
         && existsAfter(unsaidReplyPath(request.resource.data.postId, replyId));
 
-      // A moderator can clean the record up when removing a reply, but still cannot read it.
+      allow update, delete: if false;
+    }
+
+    // What lets a member see which replies are their own (so only they get a delete control). It is only a convenience pointer:
+    // moderation never relies on it, so the member may delete it. Created with the reply and the owner record above.
+    match /unsaid_my_replies/{replyId} {
+      allow read: if isAuthenticated() && resource.data.authorId == request.auth.uid;
+
+      allow create: if isAuthenticated()
+        && request.resource.data.keys().hasAll(['authorId', 'postId'])
+        && request.resource.data.keys().hasOnly(['authorId', 'postId'])
+        && request.resource.data.authorId == request.auth.uid
+        && request.resource.data.postId is string
+        && validReplyId(replyId)
+        && !exists(unsaidMyReplyPath(replyId))
+        && existsAfter(unsaidReplyPath(request.resource.data.postId, replyId))
+        && getAfter(unsaidReplyOwnerPath(replyId)).data.authorId == request.auth.uid
+        && getAfter(unsaidReplyOwnerPath(replyId)).data.postId == request.resource.data.postId;
+
       allow delete: if isAuthenticated()
-        && (resource.data.authorId == request.auth.uid || isAdmin())
+        && resource.data.authorId == request.auth.uid
         && !existsAfter(unsaidReplyPath(resource.data.postId, replyId));
 
       allow update: if false;
@@ -1252,25 +1281,17 @@ service cloud.firestore {
     }
 
     // ====================================================
-    // 8. SUSPENSIONS
+    // 8. SUSPENSIONS (member bans)
     // ====================================================
-    // suspensions/{uid} pauses an account (see isSuspended). Only admins can lift one.
+    // suspensions/{uid} restricts an account (see isSuspended). Admin bans and unbans are written only by the
+    // moderation API (Admin SDK, api/_moderation.js), which verifies the admin and records every change in
+    // moderation_log. A member can read their own document (to see that they are restricted) but nothing in it
+    // is a moderator note: those live in suspensions/{uid}/private/ban, which only admins can read.
 
     match /suspensions/{userId} {
       allow read: if isOwner(userId) || isAdmin();
 
-      // An admin suspends from the Inbox.
-      allow create: if isAdmin()
-        && request.resource.data.keys().hasAll(['source', 'reason', 'createdAt'])
-        && request.resource.data.keys().hasOnly(['source', 'reason', 'createdAt', 'reportId'])
-        && request.resource.data.source == 'admin'
-        && request.resource.data.reason is string
-        && request.resource.data.reason.size() >= 1
-        && request.resource.data.reason.size() <= 300
-        && (!('reportId' in request.resource.data) || request.resource.data.reportId is string)
-        && request.resource.data.createdAt == request.time;
-
-      // Automatic: someone reporting their chat partner as underage pauses that partner
+      // Automatic: someone reporting their chat partner as underage restricts that partner
       // until an admin reviews it. Only a real partner from that conversation can do this.
       allow create: if isAuthenticated()
         && request.auth.uid != userId
@@ -1285,8 +1306,26 @@ service cloud.firestore {
         && request.resource.data.convId is string
         && get(/databases/$(database)/documents/conversations/$(request.resource.data.convId)).data.participants.hasAll([request.auth.uid, userId]);
 
-      allow update: if false;
-      allow delete: if isAdmin();
+      // Nobody changes or lifts a restriction from a browser, admins included: that goes through the moderation API.
+      allow update, delete: if false;
+
+      match /private/{detailId} {
+        allow read: if isAdmin();
+        allow write: if false;
+      }
+    }
+
+    // Reply text kept for a moderator after a reply is removed through moderation. Short-lived (expiresAt): the API stops
+    // serving it once expired, and a Firestore TTL policy on expiresAt deletes it. Admins read it; nobody writes it from a browser.
+    match /moderation_evidence/{replyId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // Append-only history of bans, unbans and Echo removals (who, what, why, when). Written by the API only.
+    match /moderation_log/{entryId} {
+      allow read: if isAdmin();
+      allow write: if false;
     }
 
     // ====================================================

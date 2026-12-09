@@ -2,6 +2,7 @@
 // each day. Only totals leave this function: no uid, email, name or provider detail is ever returned.
 import { getAuth } from 'firebase-admin/auth';
 import { HttpError, authenticate, getAdminApp, requireAdmin, send, sendError } from './_lib.js';
+import { moderationRoute } from './_moderation.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MANILA_OFFSET_MS = 8 * 60 * 60 * 1000;
@@ -45,6 +46,11 @@ async function readAccounts() {
 }
 
 export default async function handler(req, res) {
+  // POST is member moderation (ban, unban, Echo removal), also admin-only: see api/_moderation.js.
+  if (req.method === 'POST') {
+    res.setHeader?.('Cache-Control', 'no-store');
+    return moderationRoute(req, res);
+  }
   if (req.method !== 'GET') {
     res.setHeader?.('Allow', 'GET');
     return send(res, 405, { error: 'method_not_allowed' });

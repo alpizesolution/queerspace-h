@@ -56,11 +56,14 @@ test('writing a reply and taking it back are single batches with everything the 
   assert.match(send, /batch\.set\(replyRef, \{ text: checked\.text, createdAt: serverTimestamp\(\) \}\)/, 'the public reply: text and time only');
   assert.doesNotMatch(send.slice(send.indexOf('batch.set(replyRef')), /replyRef, \{[^}]*authorId/, 'no author on the public reply');
   assert.match(send, /batch\.set\(doc\(db, 'unsaid_reply_owners', replyRef\.id\), \{ authorId: uid, postId: post\.id \}\)/, 'the writer is recorded privately');
+  assert.match(send, /batch\.set\(doc\(db, 'unsaid_my_replies', replyRef\.id\), \{ authorId: uid, postId: post\.id \}\)/, 'the member own pointer');
   assert.match(send, /replyCount: increment\(1\), lastReply: replyRef\.id/);
   assert.match(send, /unsaidReply: serverTimestamp\(\)/, 'the slow-mode stamp');
   const remove = service.slice(service.indexOf('export async function deleteUnsaidReply'), service.indexOf('/** Reports a reply'));
   assert.match(remove, /batch\.delete\(doc\(db, 'unsaid', postId, 'replies', replyId\)\)/);
-  assert.match(remove, /batch\.delete\(doc\(db, 'unsaid_reply_owners', replyId\)\)/);
+  assert.match(remove, /batch\.delete\(doc\(db, 'unsaid_my_replies', replyId\)\)/, 'the member pointer goes');
+  // The moderation owner record is never deleted from a browser: it must outlive the reply.
+  assert.doesNotMatch(remove, /unsaid_reply_owners/);
   assert.match(remove, /replyCount: increment\(-1\), lastReply: replyId/);
 });
 

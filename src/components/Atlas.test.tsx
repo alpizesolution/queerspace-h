@@ -29,7 +29,7 @@ mock.module('./AtlasMap.tsx', {
     },
   },
 });
-const { AtlasPage } = await import('./AtlasPage.tsx');
+const { AtlasMapPage: AtlasPage } = await import('./AtlasPage.tsx');
 const { MemoryPanel } = await import('./AtlasMemoryPanel.tsx');
 
 type Mem = Record<string, unknown>;

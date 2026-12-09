@@ -31,6 +31,7 @@ import {
   validateUnsaidText,
 } from '../services/unsaidService.ts';
 import { fetchIsCommunityAdmin } from '../services/communityService.ts';
+import { RESTRICTED_MESSAGE } from '../services/suspensionService.ts';
 import { whileActive } from '../utils/whileActive.ts';
 import { dailyEchoPrompt } from '../utils/dailyEchoPrompt.ts';
 import { kindAllowsReplies, kindInfo, matchesEchoFilter, type EchoFilter } from '../utils/echoKinds.ts';
@@ -195,6 +196,8 @@ export const UnsaidView: React.FC<{ replyNotices?: EchoReplyNotices; notificatio
       setAnonInfoOpen(false);
       setToast({ text: 'Your echo is out there.', ok: true });
       loadMyUnsaidIds().then((ids) => setMyIds(new Set(ids)));
+    } else if (result === 'restricted') {
+      setComposeError(RESTRICTED_MESSAGE);
     } else if (result === 'too-fast') {
       setComposeError('You can post once a minute. Take a breath and try again soon.');
     } else {
