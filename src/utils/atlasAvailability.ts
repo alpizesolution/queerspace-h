@@ -5,4 +5,4 @@
  * To bring the map back, set it to `false` and redeploy. Nothing else needs to change: the map, its configuration
  * (utils/atlasConfig.ts, the VITE_ATLAS_* settings), the memories and their coordinates are all untouched.
  */
-export const MAP_TEMPORARILY_UNAVAILABLE = true;
+export const MAP_TEMPORARILY_UNAVAILABLE = false;
