@@ -141,6 +141,16 @@ if (-not [string]::IsNullOrWhiteSpace($values['VITE_ATLAS_LABELS_URL']) -and
   throw 'VITE_ATLAS_LABELS_URL must remain the existing HTTPS tile template; no build config was generated.'
 }
 
+# CARTO answers a missing or wrong key with HTTP 200 and a tile that says "API KEY REQUIRED", so a placeholder
+# (for example key=x) builds and deploys fine and only shows up as a watermarked map. Refuse it here.
+foreach ($tileName in @('VITE_ATLAS_TILE_URL', 'VITE_ATLAS_LABELS_URL')) {
+  $tileValue = $values[$tileName]
+  if ([string]::IsNullOrWhiteSpace($tileValue)) { continue }
+  if ($tileValue -match '^https://basemaps\.cartocdn\.com/' -and $tileValue -notmatch '[?&]key=[A-Za-z0-9_-]{20,}(?:&|$)') {
+    throw "$tileName is a CARTO URL without a real key=... value (CARTO would draw API KEY REQUIRED on every tile); no build config was generated."
+  }
+}
+
 # The time keeps a rebuild of the same commit (say with a changed setting) from replacing an earlier image.
 $tag = "$commit-$([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss'))"
 $image = "asia-southeast1-docker.pkg.dev/queerkscape/queerspace/queerspace:$tag"

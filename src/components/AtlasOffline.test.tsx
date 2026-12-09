@@ -11,6 +11,8 @@ let mapRendered = 0;
 let tileConfigCalls = 0;
 mock.module('../lib/firebase.ts', { namedExports: { auth: { currentUser: { uid: 'alice', getIdToken: async () => 'token' } }, db: null } });
 mock.module('../utils/atlasConfig.ts', { namedExports: { tileConfig: () => { tileConfigCalls += 1; return { url: 'https://tiles.test/{z}/{x}/{y}.png', attribution: 'x', maxZoom: 18, tone: 'dark' }; } } });
+// The flag is pinned to true here so these tests keep covering the notice whether or not the real map is switched on.
+mock.module('../utils/atlasAvailability.ts', { namedExports: { MAP_TEMPORARILY_UNAVAILABLE: true } });
 mock.module('./AtlasMap.tsx', {
   namedExports: {
     starIcon: () => ({}),
@@ -19,7 +21,6 @@ mock.module('./AtlasMap.tsx', {
 });
 
 const { AtlasPage } = await import('./AtlasPage.tsx');
-const { MAP_TEMPORARILY_UNAVAILABLE } = await import('../utils/atlasAvailability.ts');
 
 let requests: string[] = [];
 beforeEach(() => {
@@ -28,10 +29,6 @@ beforeEach(() => {
   globalThis.fetch = (async (url: string) => { requests.push(String(url)); return { ok: true, status: 200, json: async () => ({ memories: [] }) }; }) as unknown as typeof fetch;
 });
 afterEach(() => cleanup());
-
-test('the offline switch is on', () => {
-  assert.equal(MAP_TEMPORARILY_UNAVAILABLE, true);
-});
 
 test('shows the calm notice with the exact copy', async () => {
   render(<AtlasPage memberName="Alice" />);
