@@ -53,7 +53,12 @@ async function snapshot(db) {
   for (const root of await db.listCollections()) await walk(root);
   return out;
 }
-const userIds = async (adminAuth) => (await adminAuth.listUsers(1000)).users.map((u) => u.uid).sort();
+const userIds = async (adminAuth) => {
+  const ids = [];
+  let token;
+  do { const page = await adminAuth.listUsers(1000, token); ids.push(...page.users.map((u) => u.uid)); token = page.pageToken; } while (token);
+  return ids.sort();
+};
 
 test('established guest -> username and password: same uid, every document unchanged, all of it reachable from a clean device', { skip }, async () => {
   const { db, adminAuth } = await env();
@@ -70,7 +75,7 @@ test('established guest -> username and password: same uid, every document uncha
   const profile = (name) => ({ displayName: name, pronouns: 'she/her', intention: 'open', region: 'Anywhere', topics: ['art'], aboutMe: 'here since spring', profileComplete: true, createdAt: then, updatedAt: then });
   const settings = (blocked) => ({ birthDate: new Date('1990-05-05T00:00:00Z'), blockedPartnerIds: blocked, sexualOrientation: 'Lesbian', genderExpression: [], genderIdentity: '', preferredGenderExpressions: [], exactLocation: 'Cebu', createdAt: then, updatedAt: then });
   const seed = {
-    [`users/${uid}/public/profile`]: profile('Moonflower'),
+    [`users/${uid}/public/profile`]: profile('Oldflower'),
     [`users/${uid}/private/settings`]: settings(['blocked-person']),
     [`users/${other}/public/profile`]: profile('Starfruit'),
     [`users/${other}/private/settings`]: settings([]),
@@ -86,11 +91,11 @@ test('established guest -> username and password: same uid, every document uncha
     'unsaid_my_replies/reply1': { authorId: uid, postId: 'echo2' },
     [`echo_notifications/${uid}`]: { replies: true, milestones: false },
     [`echo_notifications/${uid}/items/n1`]: { type: 'reply', postId: 'echo1', kind: 'thought', read: false, createdAt: then },
-    'community_posts/cosmos1': { authorId: uid, authorName: 'Moonflower', content: 'my cosmos post', category: 'talk', createdAt: then },
+    'community_posts/cosmos1': { authorId: uid, authorName: 'Oldflower', content: 'my cosmos post', category: 'talk', createdAt: then },
     [`community_posts/cosmos1/likes/${other}`]: { createdAt: then },
     [`stardust_totals/${uid}`]: { total: 3 },
-    [`looking_for_posts/${uid}_friends`]: { authorId: uid, authorName: 'Moonflower', intention: 'friends', status: 'active', createdAt: then, updatedAt: then },
-    'public_room_messages/room1': { authorId: uid, authorName: 'Moonflower', text: 'hi room', createdAt: then },
+    [`looking_for_posts/${uid}_friends`]: { authorId: uid, authorName: 'Oldflower', intention: 'friends', status: 'active', createdAt: then, updatedAt: then },
+    'public_room_messages/room1': { authorId: uid, authorName: 'Oldflower', text: 'hi room', createdAt: then },
     [`support_threads/${uid}`]: { lastMessage: 'help', lastFrom: 'user', updatedAt: then, unreadForTeam: false, unreadForUser: false },
     [`support_threads/${uid}/messages/s1`]: { from: 'user', text: 'help', timestamp: then },
     'reports/by-me': { reporterId: uid, targetId: 'blocked-person', targetType: 'user', reason: 'old report', timestamp: then },

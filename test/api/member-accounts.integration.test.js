@@ -23,11 +23,16 @@ async function env() {
   return { db: getFirestore(app), adminAuth: getAuth(app) };
 }
 
+// Closing each app also closes the database client that creating an account opens to pause live listeners; without this the file never exits.
+const closers = [];
+test.after(async () => { for (const close of closers) await close().catch(() => {}); });
+
 /** One "device": its own app and its own session, like a separate browser. */
 async function device() {
-  const { initializeApp } = await import('firebase/app');
+  const { initializeApp, deleteApp } = await import('firebase/app');
   const { getAuth, connectAuthEmulator, signInAnonymously } = await import('firebase/auth');
   const app = initializeApp({ apiKey: 'fake-key', projectId: process.env.GCLOUD_PROJECT, authDomain: 'localhost' }, `device-${Date.now()}-${counter += 1}`);
+  closers.push(() => deleteApp(app));
   const auth = getAuth(app);
   connectAuthEmulator(auth, `http://${process.env.FIREBASE_AUTH_EMULATOR_HOST}`, { disableWarnings: true });
   return { auth, guest: async () => (await signInAnonymously(auth)).user };
