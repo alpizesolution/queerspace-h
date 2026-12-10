@@ -1,11 +1,11 @@
 import { lazy, Suspense } from 'react';
 import {createRoot} from 'react-dom/client';
-import App from './App.tsx';
+import Root from './Root.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { QuotaNotice } from './components/QuotaNotice.tsx';
 import './index.css';
 import { hideSplash } from './utils/splash.ts';
-import { auth } from './lib/firebase.ts';
+import { auth, holdAnonymousSignIn, isFirebaseConfigured } from './lib/firebase.ts';
 import { unlockAudioOnFirstTap } from './utils/sound.ts';
 import { installQuotaWatch } from './utils/quotaGuard.ts';
 import { captureAcquisitionSource } from './utils/acquisition.ts';
@@ -17,6 +17,10 @@ installQuotaWatch();
 const AdminApp = lazy(() => import('./admin/AdminApp.tsx'));
 const isAdminRoute = /^\/admin\/?$/.test(window.location.pathname);
 const isPurityTestRoute = /^\/purity-test\/?$/.test(window.location.pathname);
+
+// The member app does not create a guest account on its own: the Welcome screen does, once the visitor has chosen (see Root.tsx). The admin page
+// is untouched, and a saved session is always restored.
+if (!isAdminRoute && isFirebaseConfigured) holdAnonymousSignIn();
 
 // Remember where a first-time visitor came from (?ref=, referring site) before anything is saved on this device.
 if (!isAdminRoute && !isPurityTestRoute) captureAcquisitionSource();
@@ -42,7 +46,7 @@ createRoot(document.getElementById('root')!).render(
         <AdminApp />
       </Suspense>
     ) : (
-      <App />
+      <Root />
     )}
     <QuotaNotice />
   </ErrorBoundary>

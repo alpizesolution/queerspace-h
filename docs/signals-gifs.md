@@ -1,5 +1,9 @@
 # GIFs in the Signal Inbox
 
+> **Hosting note:** production runs on Google Cloud Run (`queerspace-production`), not Vercel. Where this page says to set a variable in
+> Vercel, a `VITE_*` value is a build setting (see [deploying](deploying-firebase.md#releasing-the-site)) and a server-only value belongs to the
+> Cloud Run service. `vercel.json` is not applied there: `server.mjs` serves the headers, including the Content-Security-Policy.
+
 Members can send a GIPHY GIF inside a Signals conversation. It reuses the existing `send-message` action, so every check on a
 normal message (conversation membership, active pair, blocks, suspensions) applies to a GIF unchanged.
 

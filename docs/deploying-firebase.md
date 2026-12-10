@@ -1,16 +1,27 @@
 # Publishing Firestore rules and indexes
 
-The site itself deploys from GitHub to Vercel on every push to `main`. Firestore **rules** and **indexes** do not: they live in
-Firebase and have to be published separately, or a feature that needs a new rule (or index) fails in production even though the
-site is up.
+Production is **Google Cloud Run**, service `queerspace-production` (region `asia-southeast1`), in the project `queerkscape`. It is not
+Vercel, and pushing to `main` does not release it (see [Releasing the site](#releasing-the-site)). Firestore **rules** and **indexes** are
+separate from the site: they live in Firebase and have to be published on their own, or a feature that needs a new rule (or index) fails
+in production even though the site is up.
+
+## Releasing the site
+
+1. Get the change onto `live/cloud-run`, the branch production is built from, and check that branch out with no local changes.
+2. Run `prepare-cloudbuild.cmd`. It refuses any other branch or uncommitted work, collects the build settings without printing them, and
+   prints (but does not run) the `gcloud builds submit` command and the image name.
+3. Run the printed command. It builds the image from the `Dockerfile` and pushes it to Artifact Registry.
+4. Deploy that image to the Cloud Run service `queerspace-production`. Building an image does not release it.
+
+Runtime settings (server-only secrets and variables) belong to the Cloud Run service, not to the build.
 
 ## Rules for doing it safely
 
-- A rules publish replaces the project's **whole** ruleset. Never run it against a project you have not confirmed belongs to
-  QUEERSPACE (this machine also has the QUEERKSCAPE app, which has its own, different rules).
+- A rules publish replaces the project's **whole** ruleset. Never run it against a project you have not confirmed is the one this
+  site uses.
 - The scripts below never choose a project for you. You always name it, and a placeholder, an emulator (`demo-…`) id or a
   rules file from another app is refused.
-- The project id is the value of `VITE_FIREBASE_PROJECT_ID` in Vercel (Settings → Environment Variables).
+- The production project id is `queerkscape` (the `Dockerfile` and `prepare-cloudbuild.ps1` fix it as `VITE_FIREBASE_PROJECT_ID`).
 
 ## From your computer
 
@@ -38,5 +49,5 @@ repository variable `FIREBASE_PROJECT_ID` and the secret `FIREBASE_SERVICE_ACCOU
 
 ## Production builds
 
-`npm run build` first runs `scripts/check-env.mjs`: a Vercel **production** build fails if a Firebase setting is still a
-placeholder (for example `your-project-id`). A missing value only warns, because previews and local builds may not have them.
+`npm run build` first runs `scripts/check-env.mjs`, which warns about missing or placeholder Firebase settings. It only *fails* a build
+marked `VERCEL_ENV=production`, which Cloud Build does not set, so for production the check that counts is `prepare-cloudbuild.ps1`.

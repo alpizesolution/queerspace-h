@@ -96,7 +96,12 @@ test('the app is guarded as a whole: with no saved profile, nothing but the setu
   assert.equal(/<Header|<BottomNavigation|<AtlasPage|<SignalsView|<main/.test(guarded), false, 'no app screen behind the guard');
   // the age gate still comes first and an unreadable account is never treated as a new one
   assert.match(app, /setProfileLoad\(res\.cloudError \? 'failed' : 'ready'\)/);
-  assert.equal(/GoogleAuthProvider|createUserWithEmailAndPassword|signInWithPopup/.test(app + read('src/components/ProfileSetupGate.tsx') + read('src/components/ProfileEditorSheet.tsx')), false);
+  // Setup itself calls no sign-in provider. Accounts are created only through the member account service (link, never a second account),
+  // and Google sign-in is administrators-only (AuthBoundaries.test.ts).
+  assert.equal(/GoogleAuthProvider|createUserWithEmailAndPassword|signInWithPopup|linkWithCredential|EmailAuthProvider/.test(app + read('src/components/ProfileSetupGate.tsx') + read('src/components/ProfileEditorSheet.tsx')), false);
+  assert.equal(/createUserWithEmailAndPassword/.test(read('src/services/memberAccount.ts')), false, 'an account is linked to the guest, never created beside it');
+  // The profile step still comes before the account choice, and the choice is skipped for anyone who is not a guest.
+  assert.ok(app.indexOf('if (profileSetupRequired) {') < app.indexOf('if (accountChoiceOpen &&'));
 });
 
 test('an unreadable cloud account is reported as an error, not as "no profile yet"', () => {

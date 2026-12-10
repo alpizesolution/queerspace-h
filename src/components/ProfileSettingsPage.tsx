@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { ArrowLeft, Cake, Check, ChevronRight, Compass, Eye, KeyRound, LifeBuoy, Palette, Sparkles, SquarePen, SunMoon, UserRound } from 'lucide-react';
 import { AnimalAvatar } from './AnimalAvatar.tsx';
 import { BackgroundStudio } from './BackgroundStudio.tsx';
+import { AccountSecurity } from './AccountSecurity.tsx';
 import { BirthdayCorrectionSheet } from './BirthdayCorrectionSheet.tsx';
 import { CosmicBackground } from './CosmicBackground.tsx';
 import { auth } from '../lib/firebase.ts';
@@ -16,7 +17,7 @@ export const SETTINGS_SECTIONS: { id: SettingsSection; label: string; icon: Reac
   { id: 'profile', label: 'Profile', icon: <UserRound className="h-[18px] w-[18px]" aria-hidden="true" /> },
   { id: 'appearance', label: 'Appearance', icon: <Palette className="h-[18px] w-[18px]" aria-hidden="true" /> },
   { id: 'privacy', label: 'Privacy & visibility', icon: <Eye className="h-[18px] w-[18px]" aria-hidden="true" /> },
-  { id: 'account', label: 'Account', icon: <KeyRound className="h-[18px] w-[18px]" aria-hidden="true" /> },
+  { id: 'account', label: 'Account & Security', icon: <KeyRound className="h-[18px] w-[18px]" aria-hidden="true" /> },
 ];
 
 interface Props {
@@ -178,7 +179,8 @@ export const ProfileSettingsPage: React.FC<Props> = ({
             </section>
 
             <section aria-labelledby="settings-account" className={panel('account')} data-testid="settings-account">
-              <h2 id="settings-account" className="mb-2 px-1 text-[length:calc(13px_*_var(--fs,1))] font-semibold text-fg md:text-[length:calc(16px_*_var(--fs,1))]">Account</h2>
+              <h2 id="settings-account" className="mb-2 px-1 text-[length:calc(13px_*_var(--fs,1))] font-semibold text-fg md:text-[length:calc(16px_*_var(--fs,1))]">Account &amp; Security</h2>
+              <div className="mb-4"><AccountSecurity pseudonym={name} /></div>
               <Group>
                 {userPrefs.birthDate && <Row icon={<Cake className="h-[18px] w-[18px]" aria-hidden="true" />} title="Correct my birthday" hint="Reviewed by the team. Never shown to others." onClick={() => setCorrecting(true)} testId="row-birthday" />}
                 <Row icon={<LifeBuoy className="h-[18px] w-[18px]" aria-hidden="true" />} title="Help and support" hint="Talk to the team" onClick={onOpenSupport} testId="row-support" />

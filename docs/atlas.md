@@ -1,5 +1,9 @@
 # ATLAS: a shared map of memories
 
+> **Hosting note:** production runs on Google Cloud Run (`queerspace-production`), not Vercel. Where this page says to set a variable in
+> Vercel, a `VITE_*` value is a build setting (see [deploying](deploying-firebase.md#releasing-the-site)) and a server-only value belongs to the
+> Cloud Run service. `vercel.json` is not applied there: `server.mjs` serves the headers, including the Content-Security-Policy.
+
 > Every place has a story. Every story leaves a mark.
 
 Members pin a memory (a few words, a date, an optional photo; older memories also have a title) to a place. Each memory is a glowing star on a real

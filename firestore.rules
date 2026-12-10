@@ -1461,6 +1461,14 @@ service cloud.firestore {
     match /matchPrefs/{userId} {
       allow read, write: if false;
     }
+    // Member usernames (see api/_account.js). Server-only: no client can read or write the registry, and nothing here grants access to anything.
+    match /usernames/{key} {
+      allow read, write: if false;
+    }
+    match /usernameOwners/{userId} {
+      allow read, write: if false;
+    }
+
     match /apiRateLimits/{key} {
       allow read, write: if false;
     }

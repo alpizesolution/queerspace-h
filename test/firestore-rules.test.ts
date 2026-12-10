@@ -3628,3 +3628,46 @@ test('S-IMG: a browser can NEVER write a picture into a support message (picture
   await assertSucceeds(adminDb().doc('support_threads/ivy/messages/pic-1').get());
   await assertFails(testEnv.authenticatedContext('eve').firestore().doc('support_threads/ivy/messages/pic-1').get());
 });
+
+// ------------------------------------------------------------------
+// Member usernames (api/_account.js): a server-only registry that grants nothing
+// ------------------------------------------------------------------
+test('UN-01: No client can read or write the username registry (members, guests or admins)', async () => {
+  await seedAdmin();
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc('usernames/moonuser92').set({ uid: 'alice', state: 'active' });
+    await ctx.firestore().doc('usernameOwners/alice').set({ key: 'moonuser92', state: 'active' });
+  });
+  const member = testEnv.authenticatedContext('alice', { firebase: { sign_in_provider: 'password' } } as any).firestore();
+  const guest = testEnv.authenticatedContext('bob', { firebase: { sign_in_provider: 'anonymous' } } as any).firestore();
+  for (const db of [member, guest, adminDb(), testEnv.unauthenticatedContext().firestore()]) {
+    await assertFails(db.doc('usernames/moonuser92').get());
+    await assertFails(db.collection('usernames').get());
+    await assertFails(db.doc('usernameOwners/alice').get());
+    await assertFails(db.doc('usernames/newname').set({ uid: 'alice', state: 'active' }));
+    await assertFails(db.doc('usernames/moonuser92').update({ uid: 'bob' }));
+    await assertFails(db.doc('usernames/moonuser92').delete());
+    await assertFails(db.doc('usernameOwners/alice').set({ key: 'x', state: 'active' }));
+  }
+});
+
+test('UN-02: Holding a username grants nothing: a password-signed-in member is not an admin, even with an admins/{uid} document', async () => {
+  await seedAdmin('alice'); // a planted admins/alice document
+  await seedInbox();
+  const password = testEnv.authenticatedContext('alice', { firebase: { sign_in_provider: 'password' } } as any).firestore();
+  await assertFails(password.collection('suggestions').get());
+  await assertFails(password.collection('reports').get());
+  await assertFails(password.doc('suggestions/s1').update({ status: 'done' }));
+  await assertFails(password.doc('admins/alice').set({ note: 'me' }));
+  // The existing admin path is unchanged: Google plus the document.
+  await assertSucceeds(testEnv.authenticatedContext('alice', google).firestore().collection('suggestions').get());
+});
+
+test('UN-03: A username login does not change who may read or write a member\'s own data', async () => {
+  const member = testEnv.authenticatedContext('alice', { firebase: { sign_in_provider: 'password' } } as any).firestore();
+  const guestAsAlice = testEnv.authenticatedContext('alice', { firebase: { sign_in_provider: 'anonymous' } } as any).firestore();
+  const other = testEnv.authenticatedContext('bob', { firebase: { sign_in_provider: 'password' } } as any).firestore();
+  await assertSucceeds(member.doc('users/alice/private/settings').get());
+  await assertSucceeds(guestAsAlice.doc('users/alice/private/settings').get());
+  await assertFails(other.doc('users/alice/private/settings').get());
+});

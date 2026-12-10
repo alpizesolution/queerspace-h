@@ -8,7 +8,7 @@ interface AuthStatusBadgeProps {
 
 /** Quiet session indicator: a dot plus a short label on wider screens, full detail in the tooltip. */
 export const AuthStatusBadge: React.FC<AuthStatusBadgeProps> = ({ className = '' }) => {
-  const { status, shortUid, isAnonymous } = useFirebaseAuth();
+  const { status, isAnonymous } = useFirebaseAuth();
 
   let dot: React.ReactNode;
   let label: string;
@@ -22,8 +22,8 @@ export const AuthStatusBadge: React.FC<AuthStatusBadgeProps> = ({ className = ''
       break;
     case 'connected':
       dot = <span className="w-2 h-2 rounded-full bg-emerald-400" />;
-      label = isAnonymous ? `Anon #${shortUid || 'user'}` : 'Signed in';
-      title = `Connected anonymously${shortUid ? ` as #${shortUid}` : ''}`;
+      label = isAnonymous ? 'Guest' : 'Signed in';
+      title = isAnonymous ? 'Connected as a guest' : 'Signed in to your account';
       break;
     case 'error':
       dot = <WifiOff className="w-3 h-3 text-amber-400" />;

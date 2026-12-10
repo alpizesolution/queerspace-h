@@ -117,9 +117,10 @@ const FAQS: { q: string; a: React.ReactNode }[] = [
     q: 'Do I need an account?',
     a: (
       <>
-        No. You get an anonymous account that stays in this browser. If you clear site data or switch devices,
-        you start fresh. <Strong>Signing out</Strong> also removes your profile and connections from this
-        device, and they can't be brought back.
+        No. You can use QUEERSPACE as a guest, with no login. A guest profile stays with this browser and may not be available on another
+        device. To reach your profile from another device, create an account in <Strong>Settings</Strong>: a permanent username and a password.
+        Your username is only for signing in; other members see your pseudonym. If you forget your password, there is currently no way to
+        reset it. <Strong>Signing out</Strong> as a guest removes your profile from this device, and it can't be brought back.
       </>
     ),
   },
