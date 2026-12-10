@@ -21,7 +21,8 @@ import {
 } from 'lucide-react';
 import { BMC_URL } from './Footer.tsx';
 import { AnimalAvatar } from './AnimalAvatar.tsx';
-import { signOutMember } from '../lib/firebase.ts';
+import { auth, signOutMember } from '../lib/firebase.ts';
+import { memberAccountStatus } from '../services/memberAccount.ts';
 
 export type MenuInfoModal = 'about' | 'faq' | 'guidelines' | 'privacy' | 'terms';
 
@@ -240,7 +241,13 @@ export const MenuDrawer: React.FC<MenuDrawerProps> = ({
             </li>
             {confirmingSignOut && (
               <li role="alertdialog" aria-label="Confirm sign out" className="mx-1 mb-1 rounded-xl border border-berry/40 bg-berry/10 p-3 text-[length:calc(13px_*_var(--fs,1))] text-fg/90">
-                <p>Your QUEERSPACE account lives on this device and has no password. Signing out removes your profile and connections from it, and they can’t be brought back.</p>
+                {memberAccountStatus(auth?.currentUser).kind === 'member' ? (
+                  <p>You can sign back in on any device with your username and password. If you forget your password, there is currently no way to reset it.</p>
+                ) : memberAccountStatus(auth?.currentUser).kind === 'legacy' ? (
+                  <p>You can sign back in on any device with your email and password. If you forget your password, there is currently no way to reset it here.</p>
+                ) : (
+                  <p>You’re using QUEERSPACE as a guest, so there’s no login to come back with. Signing out removes your profile and connections from this device, and they can’t be brought back. To keep them, create an account in Settings first.</p>
+                )}
                 <div className="mt-3 flex gap-2">
                   <button type="button" onClick={() => setConfirmingSignOut(false)} className="btn btn-ghost flex-1" autoFocus>Stay signed in</button>
                   <button type="button" disabled={signingOut} onClick={() => { setSigningOut(true); void signOutMember(); }} className="btn btn-danger flex-1" data-testid="menu-signout-confirm">Sign out</button>

@@ -223,6 +223,10 @@ export async function saveAnonymousProfile(
 
     // Save public profile. createdAt is stamped once, so the admin page can chart new members.
     const existingPublicSnap = await getDoc(publicRef);
+    // A finished profile is never turned back into an unfinished one: that only happens when something saves without having read it.
+    if (existingPublicSnap.exists() && existingPublicSnap.data()?.profileComplete === true && prefs.profileComplete !== true) {
+      throw new Error('Refusing to replace a completed profile with an unfinished one.');
+    }
     const joined = existingPublicSnap.exists() && existingPublicSnap.data()?.createdAt;
     await setDoc(publicRef, joined ? publicPayload : { ...publicPayload, createdAt: serverTimestamp() }, { merge: true });
 
@@ -314,6 +318,11 @@ export async function loadAnonymousProfile(): Promise<ProfileLoadResult> {
       getDoc(publicRef),
       getDoc(privateRef),
     ]);
+
+    // "Nothing there" answered from this device's cache (offline) is not proof that the account has nothing.
+    if ([publicSnap, privateSnap].some((snap) => !snap.exists() && snap.metadata?.fromCache)) {
+      return { prefs: defaultLocal, source: 'local', fromCloudSuccess: false, cloudError: true };
+    }
 
     if (!publicSnap.exists() && !privateSnap.exists()) {
       return {

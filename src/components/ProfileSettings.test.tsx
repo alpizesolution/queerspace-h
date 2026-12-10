@@ -19,6 +19,7 @@ mock.module('../lib/firebase.ts', {
     db: null,
     auth: { currentUser: { uid: 'me-member-1', isAnonymous: true, providerData: [], email: null, getIdToken: async () => 'token' } },
     ensureAnonymousAuth: async () => null,
+    forgetMemberOnThisDevice: () => {},
     subscribeAuthState: () => () => {},
     handleFirestoreError: () => {},
     logScreenView: () => {},
@@ -134,13 +135,13 @@ test('your own background still shows on your page, from your saved setting, as 
 
 // ------------------------------------------------------------------ the settings page
 
-test('it is a full-screen page with a back button and four groups: Profile, Appearance, Privacy & visibility, Account', () => {
+test('it is a full-screen page with a back button and four groups: Profile, Appearance, Privacy & visibility, Account & Security', () => {
   settings();
   const page = screen.getByTestId('profile-settings');
   assert.match(page.className, /fixed inset-0/);
   assert.equal(screen.getByRole('heading', { level: 1 }).textContent, 'Profile settings');
   const nav = screen.getByRole('navigation', { name: 'Settings categories' });
-  assert.deepEqual(within(nav).getAllByRole('button').map((b) => b.textContent), ['Profile', 'Appearance', 'Privacy & visibility', 'Account']);
+  assert.deepEqual(within(nav).getAllByRole('button').map((b) => b.textContent), ['Profile', 'Appearance', 'Privacy & visibility', 'Account & Security']);
   assert.match(nav.className, /hidden md:block/, 'the sidebar is for wide screens; phones stack the groups');
   fireEvent.click(screen.getByRole('button', { name: 'Back to profile' }));
   assert.deepEqual(calls, ['close']);
@@ -209,15 +210,17 @@ test('Privacy & visibility: shows what others can see and points to the editor t
   assert.doesNotMatch(screen.getByTestId('profile-settings').textContent ?? '', /NSFW|mature/i);
 });
 
-test('Account: only support, and the birthday correction when there is a birthday. No What\'s New, no email, no saved-account row', () => {
+test('Account & Security: the guest card, support, and the birthday correction when there is a birthday. No What\'s New, no email, no Google, no old saved-account row', () => {
   settings({});
-  assert.equal(screen.queryByTestId('row-birthday'), null);
   assert.equal(screen.queryByTestId('row-whats-new'), null);
   assert.doesNotMatch(screen.getByTestId('settings-account').textContent ?? '', /What’s New/);
   fireEvent.click(screen.getByTestId('row-support'));
   assert.deepEqual(calls, ['support']);
   const account = screen.getByTestId('settings-account');
   assert.equal(screen.queryByTestId('row-account'), null);
+  // The test session is an anonymous guest, so the section offers the upgrade (see AccountSecurity.test.tsx for every state).
+  assert.match(account.textContent ?? '', /Guest Account/);
+  assert.match(account.textContent ?? '', /Create account/);
   assert.doesNotMatch(account.textContent ?? '', /Saved account|Saved with|@|email|Keep your conversations|Google/i);
   cleanup();
   settings({ birthDate: '1990-01-01' });
@@ -227,10 +230,12 @@ test('Account: only support, and the birthday correction when there is a birthda
 test('no email address is shown anywhere in Profile settings, even if the signed-in account carries one', () => {
   settings({});
   assert.doesNotMatch(screen.getByTestId('profile-settings').textContent ?? '', /@[a-z0-9.-]+\.[a-z]{2,}/i);
+  // The page may host the Account & Security section, but never reads or builds an email or a provider itself (AuthBoundaries.test.ts covers the rest).
   const source = fs.readFileSync('src/components/ProfileSettingsPage.tsx', 'utf8');
-  for (const forbidden of ['accountStatus', 'AccountRecoverySheet', 'status.email', 'Saved account', 'linkEmail', 'EmailAuthProvider']) {
+  for (const forbidden of ['accountStatus', 'AccountRecoverySheet', 'status.email', 'Saved account', 'linkEmail', 'EmailAuthProvider', 'internalEmail', '.email', 'GoogleAuthProvider']) {
     assert.equal(source.includes(forbidden), false, `${forbidden} is not used in Profile settings`);
   }
+  assert.ok(source.includes('<AccountSecurity'), 'account actions live in the Account & Security component');
 });
 
 test('no dead options: every row and button on the page does something', () => {

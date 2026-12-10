@@ -6,7 +6,7 @@ import path from 'node:path';
 // Vercel turns every file under api/ into a function, except files and folders whose name starts with "_".
 // The Hobby plan allows 12 Serverless Functions per deployment (Edge functions are counted separately), and a
 // failed deployment follows the moment one more file appears. This keeps a safe margin below that limit.
-const SAFE_MAX = 10;
+const SAFE_MAX = 11; // 10 before api/account.js (member username reservations); one function of margin below the limit of 12
 const ROUTE_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.jsx', '.tsx']);
 
 function routeFiles(dir = 'api') {
@@ -36,7 +36,7 @@ test('only real endpoints live in api/: no tests, specs or helpers that Vercel w
   const stray = files.filter((file) => /\.(test|spec)\.[a-z]+$/.test(file));
   assert.deepEqual(stray, [], `Move these out of api/ (tests belong in test/api/): ${stray.join(', ')}`);
   // Shared code is prefixed with "_" so it is imported, not deployed.
-  assert.deepEqual(files, ['api/admin-growth.js', 'api/age.js', 'api/atlas.js', 'api/firebase-auth.js', 'api/match.js', 'api/media-cleanup.js', 'api/pseudonym.js', 'api/room.js', 'api/signals.js', 'api/stardust.js']);
+  assert.deepEqual(files, ['api/account.js', 'api/admin-growth.js', 'api/age.js', 'api/atlas.js', 'api/firebase-auth.js', 'api/match.js', 'api/media-cleanup.js', 'api/pseudonym.js', 'api/room.js', 'api/signals.js', 'api/stardust.js']);
 });
 
 test('the public API addresses are unchanged', () => {

@@ -1,5 +1,9 @@
 # Signals API Foundation — Deployment and Contract
 
+> **Hosting note:** production runs on Google Cloud Run (`queerspace-production`), not Vercel. Where this page says to set a variable in
+> Vercel, a `VITE_*` value is a build setting (see [deploying](deploying-firebase.md#releasing-the-site)) and a server-only value belongs to the
+> Cloud Run service. `vercel.json` is not applied there: `server.mjs` serves the headers, including the Content-Security-Policy.
+
 This branch contains the first server-managed invitation API foundation. It is not yet a launch-ready Signals release.
 
 ## Vercel configuration

@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import account from './api/account.js';
 import adminGrowth from './api/admin-growth.js';
 import age from './api/age.js';
 import atlas from './api/atlas.js';
@@ -20,6 +21,7 @@ const DIST = path.join(ROOT, 'dist');
 
 // Keep this table aligned with the active (non-underscore) Vercel functions.
 const API_ROUTES = new Map([
+  ['/api/account', account],
   ['/api/admin-growth', adminGrowth],
   ['/api/age', age],
   ['/api/atlas', atlas],

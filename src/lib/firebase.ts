@@ -124,6 +124,20 @@ export function logScreenView(screen: string): void {
 // signInAnonymously call made before the first one finishes creates another account.
 let pendingAnonymousSignIn: Promise<User> | null = null;
 
+// The anonymous (guest) account is created only when a visitor has CHOSEN to be here as a new member or a guest. Until then, a device with no
+// saved session shows the Welcome screen and must not quietly get an account: a returning member who then signed in to their real account
+// would leave an unused anonymous one behind on every visit. main.tsx holds sign-in for the member app; the Welcome screen opens it. A session
+// that was restored from this device is always returned, held or not. The default is OPEN, so nothing else (admin page, tests) changes.
+let anonymousSignInAllowed = true;
+export function holdAnonymousSignIn(): void { anonymousSignInAllowed = false; }
+export function allowAnonymousSignIn(): void { anonymousSignInAllowed = true; }
+export function isAnonymousSignInAllowed(): boolean { return anonymousSignInAllowed; }
+
+/**
+ * The signed-in user, creating a guest account if there is none and a guest account is allowed yet.
+ * Returns null when there is no user: Firebase is not set up, sign-in failed, OR the visitor has not chosen yet. Every caller already treats
+ * null as "no cloud session right now" (offline, retry later) and not as a finding about the person, so a held sign-in is safe for them.
+ */
 export async function ensureAnonymousAuth(): Promise<User | null> {
   if (!auth) return null;
 
@@ -134,6 +148,7 @@ export async function ensureAnonymousAuth(): Promise<User | null> {
     if (auth.currentUser) {
       return auth.currentUser;
     }
+    if (!anonymousSignInAllowed) return null;
 
     // Everyone who arrives while this runs shares it. It is cleared afterwards, so a failure can be retried.
     pendingAnonymousSignIn ??= signInAnonymously(auth)
@@ -146,10 +161,20 @@ export async function ensureAnonymousAuth(): Promise<User | null> {
   }
 }
 
+/** Forgets the profile this device holds for the previous member (profile, blocked list, onboarding marks), so an account that signs in starts from its own cloud copy. */
+export function forgetMemberOnThisDevice(): void {
+  try {
+    const store = window.localStorage;
+    for (const key of Object.keys(store)) {
+      if (/^(queerspace|hiraya|vespera)_(user_prefs|blocked_ids|age_restricted|age_review_requested|onboarding|username_settle)/.test(key)) store.removeItem(key);
+    }
+  } catch { /* storage may be blocked; the new session is still separate */ }
+}
 
 /**
- * Ends this device's session and forgets what it kept locally (profile, blocked list, preferences), then reloads so the app starts
- * clean. Members are anonymous accounts, so there is no password to come back with: callers must have asked first.
+ * Ends this device's session and forgets what it kept locally (profile, blocked list, preferences), then reloads so the app starts clean
+ * (a device with no session shows the Welcome screen). A guest has no password to come back with, so callers must have asked first; a member
+ * can sign back in with their username and password.
  */
 export async function signOutMember(): Promise<void> {
   try { if (auth) await signOut(auth); } catch (err) { console.warn('Sign-out failed:', err); }

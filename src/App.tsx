@@ -29,7 +29,7 @@ import { isPostId, postIdFromSearch } from './utils/communityPostLink.ts';
 import { recordDailyActivity } from './services/activityService.ts';
 import { executeHonestStorageWrite } from './utils/sync-feedback.ts';
 import { saveAnonymousProfile, loadAnonymousProfile, cloudProfileSignature, saveBirthDateOnly } from './services/profilePersistence.ts';
-import { requestDurableStorage } from './services/accountLinking.ts';
+import { requestDurableStorage, settlePendingUsername, memberAccountStatus } from './services/memberAccount.ts';
 import type { ProfileBackground } from './utils/profileBackground.ts';
 import { clearProfileCache } from './services/profileViewService.ts';
 import { clearBackgroundImageCache, pruneBackgroundImages } from './services/profileBackgroundService.ts';
@@ -41,6 +41,8 @@ import { getMySuspension, RESTRICTED_MESSAGE } from './services/suspensionServic
 import { SuspendedNotice } from './components/SuspendedNotice.tsx';
 import { CheckCircle2, RadioTower } from 'lucide-react';
 import { AgeEligibilityGate } from './components/AgeEligibilityGate.tsx';
+import { AccountChoiceScreen } from './components/AuthScreens.tsx';
+import { ACCOUNT_CHOICE_PENDING, ONBOARDING_KEY } from './services/entryStage.ts';
 import { calculateAge, isAdultBirthDate } from './utils/ageEligibility.ts';
 import { submitAgeEligibilityReview, watchAgeReviewClearance } from './services/ageReviewService.ts';
 import { submitUnderageAttempt } from './services/birthdayCorrectionService.ts';
@@ -62,6 +64,8 @@ const ABOUT_PATH = /^\/about\/?$/;
 const ATLAS_PATH = /^\/atlas\/?$/;
 // ATLAS brings its own map library, so it is loaded only when a member opens it.
 const AtlasPage = lazy(() => import('./components/AtlasPage.tsx'));
+
+const ACCOUNT_UNREAD_MESSAGE = 'We haven’t been able to load your account yet. Check your connection and refresh before making changes.';
 
 export default function App() {
   const [currentView, setCurrentView] = useState<AppView>(() =>
@@ -166,6 +170,9 @@ export default function App() {
   const cloudSignatureRef = useRef<string | null>(null);
   /** True once the cloud holds this member's birthday (restored from it, or saved). It is never rewritten afterwards. */
   const cloudHasBirthDateRef = useRef(false);
+  /** The account (uid) whose cloud profile has been read this visit, found or confirmed absent. Until then nothing may be written to it. */
+  const readUidRef = useRef<string | null>(null);
+  const accountRead = () => !isFirebaseConfigured || Boolean(auth?.currentUser && readUidRef.current === auth.currentUser.uid);
   const [activeInfoModal, setActiveInfoModal] = useState<
     'about' | 'faq' | 'guidelines' | 'privacy' | 'terms' | 'contact' | null
   >(null);
@@ -265,6 +272,9 @@ export default function App() {
   const [ageGateOpen, setAgeGateOpen] = useState(() => !isAdultBirthDate(userPrefs.birthDate));
   const [ageRestricted, setAgeRestricted] = useState(() => getStorageItem('queerspace_age_restricted') === 'true');
   const [ageReviewSubmitted, setAgeReviewSubmitted] = useState(() => getStorageItem('queerspace_age_review_requested') === 'true');
+  // Get Started leaves a mark so the account choice (create an account, or stay a guest) appears once, right after the profile. Existing members never have it.
+  const [accountChoiceOpen, setAccountChoiceOpen] = useState(() => getStorageItem(ONBOARDING_KEY) === ACCOUNT_CHOICE_PENDING);
+  const finishAccountChoice = () => { setStorageItem(ONBOARDING_KEY, ''); setAccountChoiceOpen(false); };
 
   // A locked member waits for the team: when an admin allows another try, the birthday form comes back (once).
   useEffect(() => {
@@ -305,13 +315,17 @@ export default function App() {
       void requestDurableStorage();
       ensureAnonymousAuth()
         .then((user) => {
-          if (!user) setProfileLoad('ready');
+          // No session means the account could not be checked, which is not the same as having no profile.
+          if (!user) setProfileLoad('failed');
           if (user) {
+            // An account created just before the app was closed (or the connection dropped) is confirmed with the server now. Does nothing otherwise.
+            void settlePendingUsername(auth);
             loadAnonymousProfile().then((res) => {
               setProfileLoad(res.cloudError ? 'failed' : 'ready');
+              if (!res.cloudError) readUidRef.current = user.uid;
               // An adult birthday that only lives on this device goes to the cloud now, on its own. The server decides who may
               // open profiles from that one field, so it must not wait for a profile save that may never succeed.
-              if (!res.cloudHasBirthDate && isAdultBirthDate(res.prefs.birthDate) && getStorageItem('queerspace_age_restricted') !== 'true') {
+              if (!res.cloudError && !res.cloudHasBirthDate && isAdultBirthDate(res.prefs.birthDate) && getStorageItem('queerspace_age_restricted') !== 'true') {
                 void saveBirthDateOnly(res.prefs.birthDate).then((saved) => { if (saved) cloudHasBirthDateRef.current = true; });
               }
               if (!res.fromCloudSuccess) return;
@@ -337,7 +351,7 @@ export default function App() {
         })
         .catch((err) => {
           console.warn('Firebase anonymous auth setup notice:', err);
-          setProfileLoad('ready');
+          setProfileLoad('failed');
         });
     }
   }, []);
@@ -398,6 +412,11 @@ export default function App() {
     const blocked = options.blocked ?? blockedPartnerIds;
     let toSave = prefs;
     let nameProblem: string | null = null;
+    // An unread account is never written to (nor is a name reserved for it): this device's copy could replace what is really there.
+    if (!accountRead()) {
+      const local = await saveAnonymousProfile(toSave, blocked, false);
+      return { feedback: { ...local, savedToCloud: false, userMessage: ACCOUNT_UNREAD_MESSAGE }, cloudChanged: true };
+    }
     if (isFirebaseConfigured) {
       const check = await nameGate.ensure(prefs.displayName, prefs.profileComplete !== true);
       if (check.ok) {
@@ -425,6 +444,7 @@ export default function App() {
 
   // Profile and filters are saved separately: each only replaces its own fields.
   const handleSaveProfile = async (profile: ProfileFields) => {
+    if (!accountRead()) { showToast(ACCOUNT_UNREAD_MESSAGE); return; }
     // A new or changed name must be confirmed by the server before anything is saved, on this device or in the cloud.
     // Unchanged names are not re-checked. An untouched name the app made up is swapped for a free one if it was taken.
     if (isFirebaseConfigured) {
@@ -453,6 +473,7 @@ export default function App() {
    * Returns a message on failure, nothing on success.
    */
   const handleSetupProfile = async (profile: ProfileFields): Promise<string | void> => {
+    if (!accountRead()) return ACCOUNT_UNREAD_MESSAGE;
     if (isFirebaseConfigured) {
       const untouchedSuggestion = profile.displayName === userPrefs.displayName;
       const check = await nameGate.ensure(profile.displayName, untouchedSuggestion);
@@ -478,6 +499,7 @@ export default function App() {
 
   /** Saves only the profile background (from Profile settings, Appearance), through the same profile save as everything else. */
   const handleSaveBackground = async (background: ProfileBackground | null) => {
+    if (!accountRead()) { showToast(ACCOUNT_UNREAD_MESSAGE); return; }
     const next = { ...userPrefs, background };
     setUserPrefs(next);
     const { feedback, cloudChanged } = await persistPrefs(next);
@@ -671,6 +693,19 @@ export default function App() {
   const openSignalsPair = currentView === 'signals' && signalsChatVisible ? signalsResumePairId : null;
   const signalsBadge = signalsInbox.pendingIds.length + signalsInbox.acceptedUnread.length + signalsInbox.requestIds.length + totalUnread(signalsInbox.unread, openSignalsPair);
 
+  // Nothing on this device says who this member is, and the account has not been read yet (or the read failed): wait or retry.
+  // Never the birthday or profile forms, which would write a new profile over one that may exist.
+  const accountUnknown = isFirebaseConfigured && profileLoad !== 'ready' && !ageRestricted
+    && !(userPrefs.profileComplete === true && isAdultBirthDate(userPrefs.birthDate));
+  if (accountUnknown) {
+    return (
+      <div className="min-h-[100dvh] bg-ink text-fg relative">
+        <FloatingCatsBackground />
+        <ProfileSetupGate prefs={userPrefs} load={profileLoad} onSave={handleSetupProfile} />
+      </div>
+    );
+  }
+
   if (profileSetupRequired) {
     return (
       <div className="min-h-[100dvh] bg-ink text-fg relative">
@@ -684,6 +719,16 @@ export default function App() {
         <ProfileSetupGate prefs={userPrefs} load={profileLoad} onSave={handleSetupProfile} />
       </div>
     );
+  }
+
+  // After the profile, a new member chooses once: create an account, or continue as a guest. A guest is never asked again here; Settings holds the upgrade.
+  if (accountChoiceOpen && !ageGateOpen && !ageRestricted && userPrefs.profileComplete === true) {
+    if (memberAccountStatus(auth?.currentUser).kind !== 'guest') {
+      // Nothing to choose (already a member, or no cloud session): clear the mark instead of showing a screen that cannot work.
+      queueMicrotask(finishAccountChoice);
+    } else {
+      return <AccountChoiceScreen pseudonym={userPrefs.displayName} onDone={finishAccountChoice} />;
+    }
   }
 
   return (

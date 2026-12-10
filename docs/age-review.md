@@ -1,5 +1,10 @@
 # Age review: how birthdays, attempts and corrections are kept
 
+> **Hosting note:** production runs on Google Cloud Run (`queerspace-production`), not Vercel. Where this page says to set a variable in
+> Vercel, a `VITE_*` value is a build setting (see [deploying](deploying-firebase.md#releasing-the-site)) and a server-only value belongs to the
+> Cloud Run service. `vercel.json` is not applied there: `server.mjs` serves the headers, including the Content-Security-Policy. The `crons` entry in `vercel.json` does not run on Cloud Run either; a daily run needs an outside
+> scheduler calling `/api/media-cleanup` with `CRON_SECRET`.
+
 Birthdays are self-reported and private. This is an access gate, not identity verification.
 
 ## Where things live
