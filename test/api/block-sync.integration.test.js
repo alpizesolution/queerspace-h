@@ -124,3 +124,16 @@ test('a second device saving its other settings does not remove a block it never
   await a.fs.setDoc(a.fs.doc(a.store, `users/${a.uid}/private/settings`), { ...rest, updatedAt: a.fs.serverTimestamp() }, { merge: true });
   assert.deepEqual(await a.cloud(), ['made-on-the-other-device']);
 });
+
+test('rules: a client can add to the block list but never remove from it (an old tab saving its stale list is refused)', { skip }, async () => {
+  const a = await account(['keep']);
+  const ref = a.fs.doc(a.store, `users/${a.uid}/private/settings`);
+  const write = (blockedPartnerIds) => a.fs.setDoc(ref, { blockedPartnerIds, updatedAt: a.fs.serverTimestamp() }, { merge: true });
+  for (const shorter of [[], ['other'], a.fs.arrayRemove('keep'), a.fs.deleteField()]) {
+    await assert.rejects(() => write(shorter), (e) => e.code === 'permission-denied');
+  }
+  await write(a.fs.arrayUnion('more'));
+  await write(['keep', 'more', 'third']);
+  await a.fs.setDoc(ref, { exactLocation: 'Cebu', updatedAt: a.fs.serverTimestamp() }, { merge: true });
+  assert.deepEqual(await a.cloud(), ['keep', 'more', 'third']);
+});

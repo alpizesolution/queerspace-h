@@ -219,7 +219,9 @@ service cloud.firestore {
         && (!('birthDate' in request.resource.data)
             || (request.resource.data.birthDate is timestamp && request.resource.data.birthDate <= request.time - duration.value(6575, 'd')))
         // Once set, the birthday never changes from a client; corrections go through the reviewed API.
-        && (!('birthDate' in resource.data) || request.resource.data.birthDate == resource.data.birthDate);
+        && (!('birthDate' in resource.data) || request.resource.data.birthDate == resource.data.birthDate)
+        // Blocks are never removed from a client: a stale device or an old version of the app must not unblock anyone.
+        && request.resource.data.get('blockedPartnerIds', []).hasAll(resource.data.get('blockedPartnerIds', []));
 
       allow delete: if false;
     }
