@@ -39,14 +39,14 @@ test('buildPublicProfilePayload enforces field boundaries and excludes SOGIE fie
   assert.equal('blockedPartnerIds' in payload, false);
 });
 
-test('buildPrivateSettingsPayload isolates SOGIE, location, and blocklist data', () => {
-  const privatePayload = buildPrivateSettingsPayload(mockPrefs, ['blocked123']);
+test('buildPrivateSettingsPayload isolates SOGIE and location data, and carries no blocklist', () => {
+  const privatePayload = buildPrivateSettingsPayload(mockPrefs);
 
   assert.equal(privatePayload.exactLocation, 'Quezon City');
   assert.equal(privatePayload.sexualOrientation, 'Lesbian');
   assert.deepEqual(privatePayload.genderExpression, ['Femme']);
   assert.deepEqual(privatePayload.preferredGenderExpressions, ['Femme', 'Andro']);
-  assert.deepEqual(privatePayload.blockedPartnerIds, ['blocked123']);
+  assert.equal('blockedPartnerIds' in privatePayload, false, 'a profile save never replaces the cloud block list');
 
   // Verify public fields are NOT present in private payload
   assert.equal('displayName' in privatePayload, false);
@@ -55,7 +55,7 @@ test('buildPrivateSettingsPayload isolates SOGIE, location, and blocklist data',
 });
 
 test('saveAnonymousProfile saves to local storage and returns honest feedback when offline', async () => {
-  const result = await saveAnonymousProfile(mockPrefs, ['blocked123']);
+  const result = await saveAnonymousProfile(mockPrefs);
 
   assert.equal(result.savedLocally, true);
   assert.equal(typeof result.userMessage, 'string');
@@ -149,7 +149,7 @@ test('a self-described orientation saves its text and restores as Self-described
 test('cloud save then restore round-trips every cloud-stored field', () => {
   const prefs: UserPreferences = { ...local, avatar: 'cat.1.2', showGenderExpressionOnProfile: true, showSogieOnProfile: false, sexualOrientation: 'Bisexual' };
   const { updatedAt: _a, ...pub } = buildPublicProfilePayload(prefs);
-  const { updatedAt: _b, ...priv } = buildPrivateSettingsPayload(prefs, ['b1']);
+  const { updatedAt: _b, ...priv } = buildPrivateSettingsPayload(prefs);
   const restored = mergeCloudProfile({ displayName: 'Other', pronouns: 'she/her', intention: 'open', topics: [], region: '' }, pub, priv);
   for (const key of ['displayName', 'avatar', 'pronouns', 'intention', 'region', 'topics', 'showGenderExpressionOnProfile', 'showSogieOnProfile', 'showLocationOnProfile', 'sexualOrientation', 'genderExpression', 'preferredGenderExpressions'] as const) {
     assert.deepEqual(restored[key], prefs[key], key);
@@ -157,10 +157,9 @@ test('cloud save then restore round-trips every cloud-stored field', () => {
 });
 
 test('the cloud signature ignores device-only fields, so changing them skips the cloud write', () => {
-  const base = cloudProfileSignature(local, ['b1']);
-  assert.equal(cloudProfileSignature({ ...local, applyAgeFilter: false, ageMin: 30 }, ['b1']), base);
-  assert.notEqual(cloudProfileSignature({ ...local, displayName: 'Changed' }, ['b1']), base);
-  assert.notEqual(cloudProfileSignature(local, ['b1', 'b2']), base);
+  const base = cloudProfileSignature(local);
+  assert.equal(cloudProfileSignature({ ...local, applyAgeFilter: false, ageMin: 30 }), base);
+  assert.notEqual(cloudProfileSignature({ ...local, displayName: 'Changed' }), base);
 });
 
 test('age is never part of the public profile and the Show my age switch defaults to off', () => {
@@ -174,8 +173,8 @@ test('age is never part of the public profile and the Show my age switch default
 
 test('the birthday is sent to private settings only on first submission', () => {
   const prefs = { ...mockPrefs, birthDate: '1995-04-02' } as typeof mockPrefs;
-  assert.equal('birthDate' in buildPrivateSettingsPayload(prefs, []), false);
-  assert.equal('birthDate' in buildPrivateSettingsPayload(prefs, [], { withBirthDate: true }), true);
+  assert.equal('birthDate' in buildPrivateSettingsPayload(prefs), false);
+  assert.equal('birthDate' in buildPrivateSettingsPayload(prefs, { withBirthDate: true }), true);
 });
 
 test('a legacy profile without the switch restores as hidden', () => {

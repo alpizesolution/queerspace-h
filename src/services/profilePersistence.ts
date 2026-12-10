@@ -75,11 +75,10 @@ export function buildPublicProfilePayload(prefs: UserPreferences) {
 }
 
 /**
- * Normalizes private settings payload (SOGIE, exact location, filters, blocklist)
+ * Normalizes private settings payload (SOGIE, exact location, filters). The blocklist is NOT part of it: only blockSync.ts writes that, and only by adding.
  */
 export function buildPrivateSettingsPayload(
   prefs: UserPreferences,
-  blockedPartnerIds: string[] = [],
   /** Only the first submission sends the birthday; afterwards it is immutable and corrected through the reviewed API. */
   options: { withBirthDate?: boolean } = {}
 ) {
@@ -92,7 +91,6 @@ export function buildPrivateSettingsPayload(
     genderIdentity: prefs.genderIdentity === 'Self-described' ? prefs.genderIdentityCustom?.trim() || '' : prefs.genderIdentity || '',
     preferredGenderExpressions: prefs.preferredGenderExpressions || [],
     ...(options.withBirthDate && prefs.birthDate ? { birthDate: Timestamp.fromDate(new Date(`${prefs.birthDate}T00:00:00.000Z`)) } : {}),
-    blockedPartnerIds: blockedPartnerIds || [],
     updatedAt: serverTimestamp(),
   };
 }
@@ -101,9 +99,9 @@ export function buildPrivateSettingsPayload(
  * The cloud-stored content of a save, without timestamps. Equal signatures mean a cloud write
  * would change nothing, so it can be skipped (no reads, no writes).
  */
-export function cloudProfileSignature(prefs: UserPreferences, blockedPartnerIds: string[] = []): string {
+export function cloudProfileSignature(prefs: UserPreferences): string {
   const { updatedAt: _p, ...pub } = buildPublicProfilePayload(prefs);
-  const { updatedAt: _s, ...priv } = buildPrivateSettingsPayload(prefs, blockedPartnerIds);
+  const { updatedAt: _s, ...priv } = buildPrivateSettingsPayload(prefs);
   return JSON.stringify([pub, priv]);
 }
 
@@ -188,7 +186,6 @@ export function mergeCloudProfile(
  */
 export async function saveAnonymousProfile(
   prefs: UserPreferences,
-  blockedPartnerIds: string[] = [],
   /** false: save on this device only (nothing the cloud stores has changed). */
   cloud = true,
   /** withBirthDate: the member is submitting their birthday for the first time. */
@@ -197,7 +194,6 @@ export async function saveAnonymousProfile(
   let localSaved = false;
   try {
     setStorageItem(STORAGE_KEYS.USER_PREFS.current, JSON.stringify(prefs));
-    setStorageItem(STORAGE_KEYS.BLOCKED_IDS.current, JSON.stringify(blockedPartnerIds));
     localSaved = true;
   } catch (err) {
     localSaved = false;
@@ -219,7 +215,7 @@ export async function saveAnonymousProfile(
     const privateRef = doc(db, 'users', uid, 'private', 'settings');
 
     const publicPayload = buildPublicProfilePayload(prefs);
-    const privatePayload = buildPrivateSettingsPayload(prefs, blockedPartnerIds, options);
+    const privatePayload = buildPrivateSettingsPayload(prefs, options);
 
     // Save public profile. createdAt is stamped once, so the admin page can chart new members.
     const existingPublicSnap = await getDoc(publicRef);
@@ -233,10 +229,11 @@ export async function saveAnonymousProfile(
     // Check if private doc exists to safely set createdAt vs update
     const existingPrivateSnap = await getDoc(privateRef);
     if (!existingPrivateSnap.exists()) {
+      // merge: a block saved at the same moment must not be overwritten.
       await setDoc(privateRef, {
         ...privatePayload,
         createdAt: serverTimestamp(),
-      });
+      }, { merge: true });
     } else {
       await setDoc(privateRef, privatePayload, { merge: true });
     }
@@ -270,7 +267,7 @@ export async function saveBirthDateOnly(birthDate: string | undefined): Promise<
     if (existing.exists() && existing.data()?.birthDate instanceof Timestamp) return true;
     const stamp = Timestamp.fromDate(new Date(`${birthDate}T00:00:00.000Z`));
     if (existing.exists()) await setDoc(privateRef, { birthDate: stamp, updatedAt: serverTimestamp() }, { merge: true });
-    else await setDoc(privateRef, { birthDate: stamp, blockedPartnerIds: [], createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+    else await setDoc(privateRef, { birthDate: stamp, createdAt: serverTimestamp(), updatedAt: serverTimestamp() }, { merge: true });
     return true;
   } catch (err: unknown) {
     console.warn('[ProfilePersistence] Birthday sync notice:', err instanceof Error ? err.message : String(err));

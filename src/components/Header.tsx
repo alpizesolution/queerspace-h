@@ -18,6 +18,7 @@ interface HeaderProps {
   onToggleSound: () => void;
   onOpenProfile: () => void;
   onOpenSettings: () => void;
+  onCreateAccount?: () => void;
   onOpenWhatsNew: () => void;
   onOpenInfo: (modal: MenuInfoModal) => void;
   onOpenSupport: () => void;
@@ -36,6 +37,7 @@ export const Header: React.FC<HeaderProps> = ({
   onToggleSound,
   onOpenProfile,
   onOpenSettings,
+  onCreateAccount,
   onOpenWhatsNew,
   onOpenInfo,
   onOpenSupport,
@@ -136,6 +138,7 @@ export const Header: React.FC<HeaderProps> = ({
         onOpenAbout={onOpenAbout}
         onOpenProfile={onOpenProfile}
         onOpenSettings={onOpenSettings}
+        onCreateAccount={onCreateAccount}
         onOpenWhatsNew={onOpenWhatsNew}
         isSoundMuted={isSoundMuted}
         onToggleSound={onToggleSound}

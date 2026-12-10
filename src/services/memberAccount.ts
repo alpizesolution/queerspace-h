@@ -7,6 +7,7 @@ import {
   type Auth,
   type User,
 } from 'firebase/auth';
+import * as firestore from 'firebase/firestore';
 import { USERNAME_DOMAIN, internalEmail, usernameFromEmail, validateUsername } from '../../api/_username.js';
 import { passwordProblem } from '../utils/passwords.ts';
 
@@ -126,7 +127,19 @@ export interface AccountDeps {
   /** Where the "ask the server to settle this username" reminder is kept across a closed app. */
   storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null;
   linkTimeoutMs?: number;
+  /** Pauses and resumes the database connection that carries the app's live listeners (see listenersOf). */
+  listeners?: { hold: () => Promise<void>; release: () => Promise<void> };
 }
+
+/**
+ * Linking changes this account's sign-in token, and Firestore re-checks EVERY live listener the moment it does. A listener checked before
+ * the new credential is complete is refused, and a refused listener stays dead until the page is reloaded. So the connection is closed
+ * while the credential changes and reopened once the final token is in place: listeners then resume by themselves. The rules are unchanged.
+ */
+const listenersOf = (auth: Auth): NonNullable<AccountDeps['listeners']> => ({
+  hold: async () => { if (auth.app) await firestore.disableNetwork(firestore.getFirestore(auth.app)); },
+  release: async () => { if (auth.app) await firestore.enableNetwork(firestore.getFirestore(auth.app)); },
+});
 
 const SETTLE_KEY = 'queerspace_username_settle';
 const storageOf = (deps: AccountDeps) => deps.storage === undefined ? (typeof localStorage !== 'undefined' ? localStorage : null) : deps.storage;
@@ -205,6 +218,25 @@ export async function createMemberAccount(
   // From here a claim may exist. If this app is closed before settling, the next start settles it.
   store?.setItem(SETTLE_KEY, key);
 
+  // 2 and 3 change the sign-in token: live listeners wait until it is complete.
+  const listeners = deps.listeners ?? listenersOf(auth);
+  await listeners.hold().catch(() => {});
+  try {
+    return await linkAndSettle(auth, user, key, password, deps);
+  } finally {
+    await listeners.release().catch(() => {});
+  }
+}
+
+async function linkAndSettle(auth: Auth, user: User, key: string, password: string, deps: AccountDeps): Promise<AccountOutcome> {
+  const settle = () => withTimeout(settleUsername(auth, deps), 15_000).catch(() => false);
+  /** Settle the claim, then replace the token issued during linking with a complete one. */
+  const succeeded = async (): Promise<AccountOutcome> => {
+    await settle();
+    try { await withTimeout(user.getIdToken(true), 10_000); } catch { /* the SDK refreshes it later */ }
+    return { ok: true, username: key };
+  };
+
   // 2. Link.
   const link = deps.link ?? linkWithCredential;
   try {
@@ -212,17 +244,14 @@ export async function createMemberAccount(
   } catch (error) {
     const reason = failureFor(error);
     if (reason !== 'unavailable') {
-      await settleUsername(auth, deps); // Firebase gave a definite no: release the claim
+      await settle(); // Firebase gave a definite no: release the claim
       return { ok: false, reason };
     }
     // Unknown outcome (timeout, connection): ask Firebase what the account really holds.
     try {
       await user.reload();
-      if (memberAccountStatus(auth.currentUser).username === key) {
-        await settleUsername(auth, deps);
-        return { ok: true, username: key };
-      }
-      await settleUsername(auth, deps);
+      if (memberAccountStatus(auth.currentUser).username === key) return succeeded();
+      await settle();
       return { ok: false, reason: 'unavailable' };
     } catch {
       return { ok: false, reason: 'unconfirmed' }; // reminder stays; the next start settles it
@@ -230,8 +259,7 @@ export async function createMemberAccount(
   }
 
   // 3. Settle (best effort: the account already works, the registry catches up on the next start if this fails).
-  await settleUsername(auth, deps);
-  return { ok: true, username: key };
+  return succeeded();
 }
 
 /**

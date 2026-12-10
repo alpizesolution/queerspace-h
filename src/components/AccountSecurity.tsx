@@ -7,6 +7,14 @@ import { memberAccountStatus } from '../services/memberAccount.ts';
 
 type Dialog = null | 'create' | 'switch' | 'switch-signin' | 'password';
 
+/** The one account-creation sheet, opened from Account & Security and from the menu. */
+export const CreateAccountSheet: React.FC<{ pseudonym: string; onClose: () => void; onCreated: () => void }> = ({ pseudonym, onClose, onCreated }) => (
+  <Sheet title="Create Username & Password" onClose={onClose} icon={<UserRoundCheck className="h-5 w-5" />}>
+    <p className="mb-4 text-sm text-muted">This saves the profile you already have to your account. Nothing is copied or duplicated.</p>
+    <CreateAccountForm pseudonym={pseudonym} onCancel={onClose} cancelLabel="Cancel" onCreated={onCreated} />
+  </Sheet>
+);
+
 /**
  * Settings -> Account & Security. A guest sees what a guest is and can create an account from the profile they already have (same account,
  * same data). A member sees their username (permanent, no edit control) and can change their password; a legacy member sees "Saved with email"
@@ -55,17 +63,14 @@ export const AccountSecurity: React.FC<{ pseudonym: string }> = ({ pseudonym }) 
           <p className="text-[length:calc(15px_*_var(--fs,1))] font-medium text-fg">Guest Account</p>
           <p className="mt-1 text-[length:calc(13px_*_var(--fs,1))] text-muted">You’re currently using QUEERSPACE as a guest. Create an account to access your profile from another device.</p>
           <div className="mt-3 flex flex-wrap gap-2">
-            <button type="button" onClick={() => { setNotice(null); setDialog('create'); }} className="btn btn-primary btn-sm" data-testid="create-account-open">Create account</button>
+            <button type="button" onClick={() => { setNotice(null); setDialog('create'); }} className="btn btn-primary btn-sm" data-testid="create-account-open">Create Username & Password</button>
             <button type="button" onClick={() => { setNotice(null); setDialog('switch'); }} className="btn btn-secondary btn-sm"><LogIn className="h-4 w-4" aria-hidden="true" /> Sign in to a different account</button>
           </div>
         </div>
       )}
 
       {dialog === 'create' && (
-        <Sheet title="Create an account" onClose={close} icon={<UserRoundCheck className="h-5 w-5" />}>
-          <p className="mb-4 text-sm text-muted">This saves the profile you already have to your account. Nothing is copied or duplicated.</p>
-          <CreateAccountForm pseudonym={pseudonym} onCancel={close} cancelLabel="Cancel" onCreated={() => { close(); refresh((n) => n + 1); setNotice('Your account is ready. Sign in with your username and password on any device to reach this profile.'); }} />
-        </Sheet>
+        <CreateAccountSheet pseudonym={pseudonym} onClose={close} onCreated={() => { close(); refresh((n) => n + 1); setNotice('Your account is ready. Sign in with your username and password on any device to reach this profile.'); }} />
       )}
 
       {dialog === 'password' && (

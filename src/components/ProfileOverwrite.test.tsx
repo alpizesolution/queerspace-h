@@ -201,7 +201,7 @@ test('a confirmed new account (read succeeded, nothing there) still gets the nor
 
 test('saving can never turn a completed cloud profile back into an unfinished one', async () => {
   const { saveAnonymousProfile } = await import('../services/profilePersistence.ts');
-  const result = await saveAnonymousProfile({ displayName: 'Random Name', pronouns: 'she/her', intention: 'open', topics: [], region: 'Anywhere / Worldwide' }, [], true, { withBirthDate: true });
+  const result = await saveAnonymousProfile({ displayName: 'Random Name', pronouns: 'she/her', intention: 'open', topics: [], region: 'Anywhere / Worldwide' }, true, { withBirthDate: true });
   assert.equal(result.savedToCloud, false);
   assert.deepEqual(accountWrites(), []);
   assert.deepEqual(store, existingMember());

@@ -81,7 +81,7 @@ export const AccountChoiceScreen: React.FC<ChoiceProps> = ({ pseudonym, onDone }
           <span><span className="block text-[length:calc(15px_*_var(--fs,1))] font-semibold text-fg">Continue as Guest</span><span className="mt-0.5 block text-sm text-muted">Use QUEERSPACE without creating a login.</span></span>
         </button>
       </div>
-      <p className="mt-4 text-xs leading-5 text-subtle">As a guest, your profile may not be available on another device. You can create an account later in Settings.</p>
+      <p className="mt-4 text-xs leading-5 text-subtle">As a guest, your profile may not be available on another device. You can create a username and password later from the menu.</p>
     </Shell>
   );
 };

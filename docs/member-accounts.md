@@ -160,3 +160,30 @@ In this order, because publishing the rules before the list exists would lock th
 5. Release the site and API to Cloud Run `queerspace-production`, as described in the same page. Until then the old API accepts any sign-in,
    so do this straight after step 4.
 6. Run the audit again.
+
+## Blocks belong to the account
+
+The record is `users/{uid}/private/settings.blockedPartnerIds`. The app only ever adds to it (`src/services/blockSync.ts`); profile saves do not
+carry it. There is no unblock feature.
+
+- A block is filed on the device under the blocker's uid (`qs_pending_blocks`) before any network call and removed once the server confirms it.
+  It is retried on app start, on reconnecting and when the app becomes visible again.
+- Pending blocks are sent only to the account they are filed under. A member's survive signing out; a guest's are dropped with the guest account.
+- A list saved by an older version has no owner on it. It is uploaded only when the profile held on the device (same pseudonym, no differing
+  birthday) shows it is the signed-in account's. Otherwise it keeps hiding those members on that device and is never uploaded.
+- Not recoverable: a block already erased by an earlier sign-out or cleared browser data, or still unsent when browser data is cleared.
+
+## Creating a username does not interrupt live updates
+
+Firestore re-checks every live listener when the sign-in token changes, and a refused listener stays dead until reload. `createMemberAccount`
+closes the database connection while the credential is linked and reopens it once the new token is in place. Other tabs open at the same
+moment are not covered.
+
+## What stays on one device
+
+Intentionally device-only: theme, text size, mute, mature-content choice (a new device starts at "Always hide"), sticker recents and
+favourites, dismissed install and test prompts, the Purity Test score, and which reaction you picked on Echoes and room messages (the counts
+are in the cloud; the picks are cleared when signing out or switching).
+
+Affects who can reach a member, so it should follow the account but does not yet: the matching filters (age range, location and gender
+expression switches, locations after the first). On a new device they are off until set again.

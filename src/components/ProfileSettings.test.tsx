@@ -220,7 +220,7 @@ test('Account & Security: the guest card, support, and the birthday correction w
   assert.equal(screen.queryByTestId('row-account'), null);
   // The test session is an anonymous guest, so the section offers the upgrade (see AccountSecurity.test.tsx for every state).
   assert.match(account.textContent ?? '', /Guest Account/);
-  assert.match(account.textContent ?? '', /Create account/);
+  assert.match(account.textContent ?? '', /Create Username & Password/);
   assert.doesNotMatch(account.textContent ?? '', /Saved account|Saved with|@|email|Keep your conversations|Google/i);
   cleanup();
   settings({ birthDate: '1990-01-01' });

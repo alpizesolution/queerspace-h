@@ -1,6 +1,7 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getAuth, signInAnonymously, signOut, onAuthStateChanged, User, connectAuthEmulator } from 'firebase/auth';
 import { getFirestore, connectFirestoreEmulator } from 'firebase/firestore';
+import { dropPendingBlocks, flushPendingBlocks } from '../services/blockSync.ts';
 import { initializeAppCheck, ReCaptchaEnterpriseProvider } from 'firebase/app-check';
 import { Analytics, initializeAnalytics, isSupported as isAnalyticsSupported, logEvent } from 'firebase/analytics';
 
@@ -161,12 +162,15 @@ export async function ensureAnonymousAuth(): Promise<User | null> {
   }
 }
 
+/** Which reactions the previous member chose on Echoes and in the room: private to them, so the next account does not see them. */
+const PRIVATE_REACTION_KEYS = ['qs_unsaid_reacted', 'qs_room_reacted'];
+
 /** Forgets the profile this device holds for the previous member (profile, blocked list, onboarding marks, Purity Test score), so an account that signs in starts from its own cloud copy. */
 export function forgetMemberOnThisDevice(): void {
   try {
     const store = window.localStorage;
     for (const key of Object.keys(store)) {
-      if (/^(queerspace|hiraya|vespera)_(user_prefs|blocked_ids|age_restricted|age_review_requested|onboarding|username_settle|sapphic_purity_result)/.test(key)) store.removeItem(key);
+      if (/^(queerspace|hiraya|vespera)_(user_prefs|blocked_ids|age_restricted|age_review_requested|onboarding|username_settle|sapphic_purity_result|moderation_reports)/.test(key) || PRIVATE_REACTION_KEYS.includes(key)) store.removeItem(key);
     }
   } catch { /* storage may be blocked; the new session is still separate */ }
 }
@@ -177,10 +181,17 @@ export function forgetMemberOnThisDevice(): void {
  * can sign back in with their username and password.
  */
 export async function signOutMember(): Promise<void> {
+  // A member's unsent blocks get a moment to be saved (and stay filed under the account if they cannot be). A guest's account is
+  // gone after this, so nothing is kept for it.
+  const leaving = auth?.currentUser;
+  if (leaving && db) {
+    if (leaving.isAnonymous) dropPendingBlocks(leaving.uid);
+    else await Promise.race([flushPendingBlocks(db, leaving.uid), new Promise((resolve) => setTimeout(resolve, 3000))]);
+  }
   try { if (auth) await signOut(auth); } catch (err) { console.warn('Sign-out failed:', err); }
   try {
     const store = window.localStorage;
-    for (const key of Object.keys(store)) if (/^(queerspace|hiraya|vespera)_/.test(key)) store.removeItem(key);
+    for (const key of Object.keys(store)) if (/^(queerspace|hiraya|vespera)_/.test(key) || PRIVATE_REACTION_KEYS.includes(key)) store.removeItem(key);
   } catch { /* storage may be blocked; the new session is still separate */ }
   window.location.assign('/');
 }

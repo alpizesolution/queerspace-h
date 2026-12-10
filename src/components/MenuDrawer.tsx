@@ -17,7 +17,7 @@ import {
   HeartHandshake,
   Volume2,
   VolumeX,
-  LayoutDashboard,
+  LayoutDashboard, KeyRound
 } from 'lucide-react';
 import { BMC_URL } from './Footer.tsx';
 import { AnimalAvatar } from './AnimalAvatar.tsx';
@@ -33,6 +33,8 @@ interface MenuDrawerProps {
   onOpenAbout: () => void;
   onOpenProfile: () => void;
   onOpenSettings: () => void;
+  /** Opens account creation. The row is shown to guests only. */
+  onCreateAccount?: () => void;
   onOpenWhatsNew: () => void;
   isSoundMuted: boolean;
   onToggleSound: () => void;
@@ -67,6 +69,7 @@ export const MenuDrawer: React.FC<MenuDrawerProps> = ({
   onOpenAbout,
   onOpenProfile,
   onOpenSettings,
+  onCreateAccount,
   onOpenWhatsNew,
   isSoundMuted,
   onToggleSound,
@@ -168,6 +171,12 @@ export const MenuDrawer: React.FC<MenuDrawerProps> = ({
             <ChevronRight className="h-4 w-4 shrink-0 text-subtle" aria-hidden="true" />
           </button>
 
+          {onCreateAccount && memberAccountStatus(auth?.currentUser).kind === 'guest' && (
+            <button type="button" onClick={then(onCreateAccount)} data-testid="menu-create-account" className="btn btn-primary mb-2 w-full">
+              <KeyRound className="h-4 w-4" aria-hidden="true" /> Create Username &amp; Password
+            </button>
+          )}
+
           <Group title="Information">
             <li>
               <button className={rowClass} onClick={then(onOpenWhatsNew)}>
@@ -246,7 +255,7 @@ export const MenuDrawer: React.FC<MenuDrawerProps> = ({
                 ) : memberAccountStatus(auth?.currentUser).kind === 'legacy' ? (
                   <p>You can sign back in on any device with your email and password. If you forget your password, there is currently no way to reset it here.</p>
                 ) : (
-                  <p>You’re using QUEERSPACE as a guest, so there’s no login to come back with. Signing out removes your profile and connections from this device, and they can’t be brought back. To keep them, create an account in Settings first.</p>
+                  <p>You’re using QUEERSPACE as a guest, so there’s no login to come back with. Signing out removes your profile and connections from this device, and they can’t be brought back. To keep them, choose Create Username &amp; Password at the top of this menu first.</p>
                 )}
                 <div className="mt-3 flex gap-2">
                   <button type="button" onClick={() => setConfirmingSignOut(false)} className="btn btn-ghost flex-1" autoFocus>Stay signed in</button>

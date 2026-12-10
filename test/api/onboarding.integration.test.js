@@ -64,7 +64,7 @@ async function freshVisitor() {
   const persist = async (prefs, options = {}) => {
     const reserved = await x.names.reservePseudonym(prefs.displayName, { generated: options.generated === true }, send);
     assert.equal(reserved.status, 'reserved', `the name is confirmed first (${JSON.stringify(reserved)})`);
-    return x.persistence.saveAnonymousProfile({ ...prefs, displayName: reserved.name }, [], true, { withBirthDate: options.withBirthDate === true });
+    return x.persistence.saveAnonymousProfile({ ...prefs, displayName: reserved.name }, true, { withBirthDate: options.withBirthDate === true });
   };
   return { ...x, user, uid: user.uid, token, persist, send };
 }

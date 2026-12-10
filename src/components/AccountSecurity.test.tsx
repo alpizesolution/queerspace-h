@@ -25,7 +25,7 @@ test('a guest sees the Guest Account card with the agreed words, and the two act
   const text = screen.getByTestId('account-security').textContent ?? '';
   assert.match(text, /Guest Account/);
   assert.match(text, /You’re currently using QUEERSPACE as a guest\. Create an account to access your profile from another device\./);
-  assert.ok(screen.getByRole('button', { name: 'Create account' }));
+  assert.ok(screen.getByRole('button', { name: 'Create Username & Password' }));
   assert.ok(screen.getByRole('button', { name: /Sign in to a different account/ }));
   assert.equal(screen.queryByTestId('account-username'), null);
 });
@@ -33,7 +33,7 @@ test('a guest sees the Guest Account card with the agreed words, and the two act
 test('Create account from Settings opens the form for THIS profile (no second profile is offered or created)', () => {
   status = { kind: 'guest', username: null };
   render(<AccountSecurity pseudonym="Moonflower" />);
-  fireEvent.click(screen.getByRole('button', { name: 'Create account' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Create Username & Password' }));
   assert.match(document.body.textContent ?? '', /saves the profile you already have to your account\. Nothing is copied or duplicated/);
   assert.ok(screen.getByLabelText('Permanent username'));
   assert.doesNotMatch(document.body.textContent ?? '', /birthday|pseudonym field|display name/i, 'the profile is not asked for again');
@@ -64,7 +64,7 @@ test('a member sees their permanent username as plain text (no field to edit it)
   assert.doesNotMatch(document.body.textContent ?? '', /queerspace\.invalid|@/);
   assert.match(document.body.textContent ?? '', /permanent/);
   assert.match(document.body.textContent ?? '', /Moonflower/, 'the pseudonym is shown as the public name');
-  assert.equal(screen.queryByRole('button', { name: 'Create account' }), null);
+  assert.equal(screen.queryByRole('button', { name: 'Create Username & Password' }), null);
   fireEvent.click(screen.getByRole('button', { name: /Change password/ }));
   const labels = Array.from(document.querySelectorAll('label')).map((l) => l.textContent);
   assert.deepEqual(labels, ['Current password', 'New password', 'Confirm new password'], 'the password form has no username field');
@@ -82,7 +82,7 @@ test('a legacy email member sees "Saved with email" (no address), can change the
   const text = screen.getByTestId('account-security').textContent ?? '';
   assert.match(text, /Saved with email/);
   assert.doesNotMatch(text, /@|guest/i);
-  assert.equal(screen.queryByRole('button', { name: 'Create account' }), null);
+  assert.equal(screen.queryByRole('button', { name: 'Create Username & Password' }), null);
   assert.equal(screen.queryByTestId('account-username'), null);
   fireEvent.click(screen.getByRole('button', { name: 'Change password' }));
   assert.ok(screen.getByLabelText('Current password'));

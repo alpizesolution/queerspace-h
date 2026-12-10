@@ -20,7 +20,9 @@ import { generateSapphicPseudonym } from './utils/matching-logic.ts';
 import { reservePseudonym } from './services/pseudonymService.ts';
 import { createNameGate } from './services/pseudonymGate.ts';
 import { getStorageItem, setStorageItem, STORAGE_KEYS } from './utils/storage.ts';
-import { auth, ensureAnonymousAuth, isFirebaseConfigured, logScreenView, signOutMember } from './lib/firebase.ts';
+import { auth, db, ensureAnonymousAuth, isFirebaseConfigured, logScreenView, signOutMember } from './lib/firebase.ts';
+import { blocksOnThisDevice, deviceBelongsTo, flushPendingBlocks, reconcileBlocks, reconcileFromServer, recordBlock } from './services/blockSync.ts';
+import { CreateAccountSheet } from './components/AccountSecurity.tsx';
 import { ProfilePage } from './components/ProfilePage.tsx';
 import { ProfileSettingsPage } from './components/ProfileSettingsPage.tsx';
 import { ProfileNavProvider } from './components/ProfileNav.tsx';
@@ -92,10 +94,12 @@ export default function App() {
   const [setupInitialMode, setSetupInitialMode] = useState<'quick' | 'custom'>('quick');
   const [activePartner, setActivePartner] = useState<PartnerProfile | null>(null);
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
-  const [blockedPartnerIds, setBlockedPartnerIds] = useState<string[]>(() => {
-    const saved = getStorageItem(STORAGE_KEYS.BLOCKED_IDS.current, STORAGE_KEYS.BLOCKED_IDS.legacies);
-    return saved ? JSON.parse(saved) : [];
-  });
+  const [blockedPartnerIds, setBlockedPartnerIds] = useState<string[]>(() => blocksOnThisDevice(auth?.currentUser?.uid ?? null));
+  /** The account this visit's blocks belong to, and whether its cloud list has been reconciled with this device's. */
+  const blockUidRef = useRef<string | null>(null);
+  const blocksReconciledRef = useRef(false);
+  const deviceProfileRef = useRef<UserPreferences | null>(null);
+  const [createAccountOpen, setCreateAccountOpen] = useState(false);
 
   const [profileEditOpen, setProfileEditOpen] = useState(false);
   const [profileSettingsOpen, setProfileSettingsOpen] = useState(false);
@@ -320,9 +324,18 @@ export default function App() {
           if (user) {
             // An account created just before the app was closed (or the connection dropped) is confirmed with the server now. Does nothing otherwise.
             void settlePendingUsername(auth);
+            blockUidRef.current = user.uid;
+            // What this device held before the cloud copy replaces it: the evidence of whose an old, ownerless block list is.
+            try { deviceProfileRef.current = JSON.parse(getStorageItem(STORAGE_KEYS.USER_PREFS.current, STORAGE_KEYS.USER_PREFS.legacies) || 'null'); } catch { deviceProfileRef.current = null; }
             loadAnonymousProfile().then((res) => {
               setProfileLoad(res.cloudError ? 'failed' : 'ready');
               if (!res.cloudError) readUidRef.current = user.uid;
+              if (!res.cloudError) {
+                const proven = deviceBelongsTo(deviceProfileRef.current, { displayName: res.cloudDisplayName, birthDate: res.cloudHasBirthDate ? res.prefs.birthDate : undefined });
+                blocksReconciledRef.current = true;
+                setBlockedPartnerIds(reconcileBlocks(user.uid, res.blockedPartnerIds ?? [], proven));
+              }
+              void syncBlocks();
               // An adult birthday that only lives on this device goes to the cloud now, on its own. The server decides who may
               // open profiles from that one field, so it must not wait for a profile save that may never succeed.
               if (!res.cloudError && !res.cloudHasBirthDate && isAdultBirthDate(res.prefs.birthDate) && getStorageItem('queerspace_age_restricted') !== 'true') {
@@ -334,17 +347,9 @@ export default function App() {
               setAgeGateOpen(!isAdultBirthDate(res.prefs.birthDate));
               setAgeRestricted(false);
               // With no public profile in the cloud yet, nothing counts as already saved, so the next save writes it.
-              cloudSignatureRef.current = res.cloudHasProfile === false ? null : cloudProfileSignature(res.prefs, res.blockedPartnerIds ?? []);
+              cloudSignatureRef.current = res.cloudHasProfile === false ? null : cloudProfileSignature(res.prefs);
               // The cloud copy of a birthday is never overwritten.
               if (res.cloudHasBirthDate) cloudHasBirthDateRef.current = true;
-              // Never shrink the blocklist: keep this device's blocks and add any saved in the cloud.
-              const cloudBlocked = res.blockedPartnerIds ?? [];
-              setBlockedPartnerIds((current) => {
-                if (cloudBlocked.every((id) => current.includes(id))) return current;
-                const merged = [...new Set([...current, ...cloudBlocked])];
-                setStorageItem(STORAGE_KEYS.BLOCKED_IDS.current, JSON.stringify(merged));
-                return merged;
-              });
             });
             getMySuspension().then((s) => setSuspended(Boolean(s)));
           }
@@ -355,6 +360,35 @@ export default function App() {
         });
     }
   }, []);
+
+  /** Sends this account's unsent blocks, first reconciling if the start could not. Does nothing for any other signed-in account. */
+  const syncBlocks = async (): Promise<boolean> => {
+    const uid = blockUidRef.current;
+    if (!db || !uid || auth?.currentUser?.uid !== uid) return false;
+    if (!blocksReconciledRef.current) {
+      const shown = await reconcileFromServer(db, uid, deviceProfileRef.current);
+      if (shown) { blocksReconciledRef.current = true; setBlockedPartnerIds((current) => [...new Set([...current, ...shown])]); }
+    }
+    return flushPendingBlocks(db, uid);
+  };
+
+  // A block made offline, or one that failed to save, is sent when the connection or the app comes back.
+  useEffect(() => {
+    const retry = () => { if (document.visibilityState !== 'hidden') void syncBlocks(); };
+    window.addEventListener('online', retry);
+    document.addEventListener('visibilitychange', retry);
+    return () => { window.removeEventListener('online', retry); document.removeEventListener('visibilitychange', retry); };
+    // syncBlocks only reads refs and stable setters.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /** Hides the member now, files the block under this account, and tries to save it. Resolves false if it is not in the cloud yet. */
+  const blockMember = (memberId: string): Promise<boolean> => {
+    recordBlock(blockUidRef.current ?? auth?.currentUser?.uid ?? null, memberId);
+    setBlockedPartnerIds((current) => (current.includes(memberId) ? current : [...current, memberId]));
+    // Offline, the write waits for the connection, so the message does not wait for it.
+    return Promise.race([syncBlocks(), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 4000))]);
+  };
 
   const handleToggleSound = () => {
     setIsSoundMuted((prev) => {
@@ -408,13 +442,12 @@ export default function App() {
   const nameGate = useRef(createNameGate((name, options) => reservePseudonym(name, options))).current;
 
   /** Saves on this device, and to the cloud only when something the cloud stores has changed and the name is confirmed. */
-  const persistPrefs = async (prefs: UserPreferences, options: { withBirthDate?: boolean; blocked?: string[] } = {}) => {
-    const blocked = options.blocked ?? blockedPartnerIds;
+  const persistPrefs = async (prefs: UserPreferences, options: { withBirthDate?: boolean } = {}) => {
     let toSave = prefs;
     let nameProblem: string | null = null;
     // An unread account is never written to (nor is a name reserved for it): this device's copy could replace what is really there.
     if (!accountRead()) {
-      const local = await saveAnonymousProfile(toSave, blocked, false);
+      const local = await saveAnonymousProfile(toSave, false);
       return { feedback: { ...local, savedToCloud: false, userMessage: ACCOUNT_UNREAD_MESSAGE }, cloudChanged: true };
     }
     if (isFirebaseConfigured) {
@@ -425,11 +458,11 @@ export default function App() {
         nameProblem = check.message;
       }
     }
-    const signature = cloudProfileSignature(toSave, blocked);
+    const signature = cloudProfileSignature(toSave);
     // The birthday is immutable once the cloud has it, so it is sent only until the cloud is known to hold it.
     const withBirthDate = Boolean(options.withBirthDate || (!cloudHasBirthDateRef.current && isAdultBirthDate(toSave.birthDate)));
     const cloudChanged = withBirthDate || signature !== cloudSignatureRef.current;
-    const feedback = await saveAnonymousProfile(toSave, blocked, cloudChanged && !nameProblem, { withBirthDate });
+    const feedback = await saveAnonymousProfile(toSave, cloudChanged && !nameProblem, { withBirthDate });
     // The birthday does not wait for the rest: a refused name or a failed profile write must not leave the server without it.
     if (withBirthDate && !feedback.savedToCloud && await saveBirthDateOnly(toSave.birthDate)) cloudHasBirthDateRef.current = true;
     if (nameProblem && cloudChanged) {
@@ -632,11 +665,8 @@ export default function App() {
   /** Blocks a member from Looking For: hidden from this member's board, and the server refuses their Signals. */
   const handleBlockMember = (memberId: string) => {
     if (!memberId || blockedPartnerIds.includes(memberId)) return;
-    const updated = [...blockedPartnerIds, memberId];
-    setBlockedPartnerIds(updated);
-    setStorageItem(STORAGE_KEYS.BLOCKED_IDS.current, JSON.stringify(updated));
-    void persistPrefs(userPrefs, { blocked: updated }).then(({ feedback }) => {
-      showToast(feedback.savedToCloud ? 'Blocked. You won’t see their posts and they can’t Signal you.' : 'Blocked on this device. We’ll sync it when you’re back online.');
+    void blockMember(memberId).then((saved) => {
+      showToast(saved ? 'Blocked. You won’t see their posts and they can’t Signal you.' : 'Blocked on this device. We’ll sync it when you’re back online.');
     });
   };
 
@@ -645,9 +675,7 @@ export default function App() {
     statusOutcome?: { reportSent?: boolean; convEnded?: boolean; isCloud?: boolean }
   ) => {
     if (activePartner) {
-      const updated = [...blockedPartnerIds, activePartner.id];
-      setBlockedPartnerIds(updated);
-      setStorageItem(STORAGE_KEYS.BLOCKED_IDS.current, JSON.stringify(updated));
+      void blockMember(activePartner.id);
 
       // Record structured report log
       try {
@@ -827,6 +855,7 @@ export default function App() {
           isSoundMuted={isSoundMuted}
           onToggleSound={handleToggleSound}
           onOpenProfile={openOwnProfile}
+          onCreateAccount={() => setCreateAccountOpen(true)}
           onOpenSettings={() => setSettingsOpen(true)}
           onOpenWhatsNew={() => setWhatsNewOpen(true)}
           onOpenInfo={(modal) => setActiveInfoModal(modal)}
@@ -939,6 +968,11 @@ export default function App() {
 
       {profileEditOpen && !ageGateOpen && !ageRestricted && (
         <ProfileEditorSheet currentPrefs={userPrefs} onClose={() => setProfileEditOpen(false)} onSave={handleSaveProfile} />
+      )}
+
+      {createAccountOpen && !ageGateOpen && !ageRestricted && (
+        <CreateAccountSheet pseudonym={userPrefs.displayName} onClose={() => setCreateAccountOpen(false)}
+          onCreated={() => { setCreateAccountOpen(false); showToast('Your account is ready. Sign in with your username and password on any device.'); }} />
       )}
 
       <DonationModal isOpen={donationModalOpen} onClose={() => setDonationModalOpen(false)} />
