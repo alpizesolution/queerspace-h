@@ -18,6 +18,8 @@ test('Profile posts query', { skip }, async (t) => {
     firestore: { rules: fs.readFileSync('./firestore.rules', 'utf8'), host, port: Number(port) },
   });
   t.after(() => env.cleanup());
+  const context = env.authenticatedContext.bind(env);
+  env.authenticatedContext = (uid) => context(uid, { firebase: { sign_in_provider: 'anonymous' } }); // members here are guests
 
   const day = 86_400_000;
   const base = Date.parse('2026-10-01T00:00:00Z');

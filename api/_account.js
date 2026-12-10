@@ -6,7 +6,11 @@
 // WHAT THIS IS, AND IS NOT. Firebase Auth owns the login: the Email/Password address `<key>@u.queerspace.invalid` is unique there, and Auth is the
 // final judge of "taken". This registry does the things Auth cannot: it enforces the format and the reserved words on the server (a modified
 // client could otherwise link any name), it makes a claim visible before the link so two people cannot both be told "free", and it remembers
-// who holds a name. It is NOT an authorization mechanism: nothing is allowed or denied because of what is in it, and no rule reads it.
+// who holds a name. It also decides access: a username login counts as a member only when usernames/{key}.uid is that very account
+// (firestore.rules isUsernameCredential, api/_lib.js isMemberCredential).
+//
+// OWNERSHIP IS PERMANENT. Firebase lets a signed-in account change its login email, which frees the internal address for anyone to
+// register. The registry does not follow: an active claim is never deleted or moved, so the newcomer gets no access under that name.
 //
 // THE SEQUENCE (every step is safe to repeat, and every failure is recoverable):
 //   1. reserve  : the server records a PENDING claim for this account (a transaction, so two people cannot both win).
@@ -27,15 +31,28 @@ import { USERNAME_DOMAIN, internalEmail, usernameFromEmail, validateUsername } f
 export const PENDING_TTL_MS = 10 * 60 * 1000;
 const ATTEMPTS = 4;
 
-/** The username this account has linked in Auth (the Email/Password provider's internal address), or null. Auth is the truth. */
-export async function usernameInAuth(adminAuth, uid) {
-  let record;
+async function authRecord(adminAuth, uid) {
   try {
-    record = await adminAuth.getUser(uid);
+    return await adminAuth.getUser(uid);
   } catch (error) {
     if (error?.code === 'auth/user-not-found') return null;
     throw error;
   }
+}
+
+/**
+ * Whether an account has any sign-in or email attached. A pending claim is never given up for one that does: it may have linked the name
+ * and then had its login email changed, and Auth freeing that address must not hand the name to somebody else.
+ */
+async function hasSignIn(adminAuth, uid) {
+  const record = await authRecord(adminAuth, uid);
+  return Boolean(record && (record.email || record.providerData.length));
+}
+
+/** The username this account has linked in Auth (the Email/Password provider's internal address), or null. Auth is the truth. */
+export async function usernameInAuth(adminAuth, uid) {
+  const record = await authRecord(adminAuth, uid);
+  if (!record) return null;
   const password = record.providerData.find((p) => p.providerId === 'password' && typeof p.email === 'string');
   return password ? usernameFromEmail(password.email) : null;
 }
@@ -101,6 +118,7 @@ export async function reserveUsername({ db, adminAuth, uid, username, now = Date
       await promote(db, outcome.other, key);
       throw new HttpError(409, 'username_taken');
     }
+    if (await hasSignIn(adminAuth, outcome.other)) throw new HttpError(409, 'username_taken');
     if (now - outcome.pendingAt < PENDING_TTL_MS) throw new HttpError(409, 'username_busy');
     await releaseIfStillPending(db, outcome.other, key, outcome.pendingAt);
   }
@@ -142,6 +160,8 @@ export async function settleUsername({ db, adminAuth, uid }) {
       const [claim, owner] = await tx.getAll(claimRef(db, key), ownerRef(db, uid));
       if (claim.exists && claim.data().uid !== uid) return { status: 'unregistered', username: key };
       if (!claim.exists && !checked.ok) return { status: 'unregistered', username: key };
+      // An account keeps its first registered name for good; a login moved to a second one is reported, never registered.
+      if (owner.exists && owner.data().key !== key && owner.data().state === 'active') return { status: 'unregistered', username: key };
       // A pending claim for some OTHER name this account had is dropped: it ended up with this one.
       if (owner.exists && owner.data().key !== key) {
         const stale = await tx.get(claimRef(db, owner.data().key));
@@ -153,6 +173,8 @@ export async function settleUsername({ db, adminAuth, uid }) {
       return { status: 'active', username: key };
     });
   }
+  // No username in Auth. Release the pending claim only if nothing at all is linked (see hasSignIn).
+  if (await hasSignIn(adminAuth, uid)) return { status: 'none' };
   return db.runTransaction(async (tx) => {
     const owner = await tx.get(ownerRef(db, uid));
     if (!owner.exists || owner.data().state !== 'pending') return { status: 'none' };

@@ -20,7 +20,7 @@ import { generateSapphicPseudonym } from './utils/matching-logic.ts';
 import { reservePseudonym } from './services/pseudonymService.ts';
 import { createNameGate } from './services/pseudonymGate.ts';
 import { getStorageItem, setStorageItem, STORAGE_KEYS } from './utils/storage.ts';
-import { auth, ensureAnonymousAuth, isFirebaseConfigured, logScreenView } from './lib/firebase.ts';
+import { auth, ensureAnonymousAuth, isFirebaseConfigured, logScreenView, signOutMember } from './lib/firebase.ts';
 import { ProfilePage } from './components/ProfilePage.tsx';
 import { ProfileSettingsPage } from './components/ProfileSettingsPage.tsx';
 import { ProfileNavProvider } from './components/ProfileNav.tsx';
@@ -698,10 +698,12 @@ export default function App() {
   const accountUnknown = isFirebaseConfigured && profileLoad !== 'ready' && !ageRestricted
     && !(userPrefs.profileComplete === true && isAdultBirthDate(userPrefs.birthDate));
   if (accountUnknown) {
+    const kind = memberAccountStatus(auth?.currentUser).kind;
     return (
       <div className="min-h-[100dvh] bg-ink text-fg relative">
         <FloatingCatsBackground />
-        <ProfileSetupGate prefs={userPrefs} load={profileLoad} onSave={handleSetupProfile} />
+        <ProfileSetupGate prefs={userPrefs} load={profileLoad} onSave={handleSetupProfile}
+          onSignOut={kind === 'guest' || kind === 'none' ? undefined : () => void signOutMember()} />
       </div>
     );
   }

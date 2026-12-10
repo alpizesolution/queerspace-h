@@ -13,6 +13,30 @@ import 'firebase/compat/firestore';
 
 let testEnv: RulesTestEnvironment;
 
+// The rules require a member credential, not just a signed-in user. Contexts that do not name a sign-in provider get the persona
+// below: a guest by default. Run the whole file as another kind of member with RULES_PERSONA=username or RULES_PERSONA=grandfathered
+// (it also shows that the extra document read those two cost keeps every rule inside Firestore's limits).
+const PERSONA = process.env.RULES_PERSONA ?? 'guest';
+const loginNameFor = (uid: string) => `m_${uid}`.toLowerCase().replace(/[^a-z0-9_.]/g, '_').slice(0, 20);
+function personaToken(uid: string): Record<string, unknown> {
+  if (PERSONA === 'username') return { email: `${loginNameFor(uid)}@u.queerspace.invalid`, firebase: { sign_in_provider: 'password' } };
+  if (PERSONA === 'grandfathered') return { email: `${uid}@example.com`, firebase: { sign_in_provider: 'password' } };
+  return { firebase: { sign_in_provider: 'anonymous' } };
+}
+// zed, solo, half and flairer* are made up inside single tests.
+const personaUids = () => new Set([...ELIGIBLE_UIDS, 'zed', 'solo', 'solokid', 'half', ...Array.from({ length: 20 }, (_, i) => `flairer${i}`), ...[...fs.readFileSync('./test/firestore-rules.test.ts', 'utf8')
+  .matchAll(/(?:authenticatedContext|stampedAdd|supportSend|echoAs|postUnsaidAs|reactAs|likeAs|replyAs|lfCreate|seedEligibleMember)\('([A-Za-z0-9_-]+)'/g)].map((m) => m[1])]);
+async function seedPersonas() {
+  if (PERSONA === 'guest') return;
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    for (const uid of personaUids()) {
+      if (PERSONA === 'username') await db.doc(`usernames/${loginNameFor(uid)}`).set({ uid, state: 'active' });
+      else await db.doc(`grandfatheredAccounts/${uid}`).set({ reason: 'test' });
+    }
+  });
+}
+
 before(async () => {
   try {
     const rulesContent = fs.readFileSync('./firestore.rules', 'utf8');
@@ -25,6 +49,8 @@ before(async () => {
         port: Number((process.env.FIRESTORE_EMULATOR_HOST || '127.0.0.1:8080').split(':')[1]),
       },
     });
+    const context = testEnv.authenticatedContext.bind(testEnv);
+    testEnv.authenticatedContext = (uid: string, token?: any) => context(uid, token?.firebase ? token : { ...token, ...personaToken(uid) });
   } catch (err: any) {
     console.error('ERROR INITIALIZING TEST ENV:', err?.stack || err?.message || err);
     throw err;
@@ -53,6 +79,7 @@ beforeEach(async () => {
   if (testEnv) {
     await testEnv.clearFirestore();
     for (const uid of ELIGIBLE_UIDS) await seedEligibleMember(uid);
+    await seedPersonas();
   }
 });
 
@@ -3630,7 +3657,7 @@ test('S-IMG: a browser can NEVER write a picture into a support message (picture
 });
 
 // ------------------------------------------------------------------
-// Member usernames (api/_account.js): a server-only registry that grants nothing
+// Member usernames (api/_account.js): a server-only registry that grants no admin or other-member access
 // ------------------------------------------------------------------
 test('UN-01: No client can read or write the username registry (members, guests or admins)', async () => {
   await seedAdmin();
@@ -3638,7 +3665,7 @@ test('UN-01: No client can read or write the username registry (members, guests 
     await ctx.firestore().doc('usernames/moonuser92').set({ uid: 'alice', state: 'active' });
     await ctx.firestore().doc('usernameOwners/alice').set({ key: 'moonuser92', state: 'active' });
   });
-  const member = testEnv.authenticatedContext('alice', { firebase: { sign_in_provider: 'password' } } as any).firestore();
+  const member = testEnv.authenticatedContext('alice', usernameLogin('moonuser92')).firestore();
   const guest = testEnv.authenticatedContext('bob', { firebase: { sign_in_provider: 'anonymous' } } as any).firestore();
   for (const db of [member, guest, adminDb(), testEnv.unauthenticatedContext().firestore()]) {
     await assertFails(db.doc('usernames/moonuser92').get());
@@ -3651,10 +3678,12 @@ test('UN-01: No client can read or write the username registry (members, guests 
   }
 });
 
-test('UN-02: Holding a username grants nothing: a password-signed-in member is not an admin, even with an admins/{uid} document', async () => {
+test('UN-02: Holding a username grants no admin access: a password-signed-in member is not an admin, even with an admins/{uid} document', async () => {
   await seedAdmin('alice'); // a planted admins/alice document
   await seedInbox();
-  const password = testEnv.authenticatedContext('alice', { firebase: { sign_in_provider: 'password' } } as any).firestore();
+  await seedUsername('alice', 'alice_login');
+  const password = testEnv.authenticatedContext('alice', usernameLogin('alice_login')).firestore();
+  await assertSucceeds(password.doc('users/alice/private/settings').get()); // a member, just not an admin
   await assertFails(password.collection('suggestions').get());
   await assertFails(password.collection('reports').get());
   await assertFails(password.doc('suggestions/s1').update({ status: 'done' }));
@@ -3664,10 +3693,146 @@ test('UN-02: Holding a username grants nothing: a password-signed-in member is n
 });
 
 test('UN-03: A username login does not change who may read or write a member\'s own data', async () => {
-  const member = testEnv.authenticatedContext('alice', { firebase: { sign_in_provider: 'password' } } as any).firestore();
+  await seedUsername('alice', 'alice_login');
+  await seedUsername('bob', 'bob_login');
+  const member = testEnv.authenticatedContext('alice', usernameLogin('alice_login')).firestore();
   const guestAsAlice = testEnv.authenticatedContext('alice', { firebase: { sign_in_provider: 'anonymous' } } as any).firestore();
-  const other = testEnv.authenticatedContext('bob', { firebase: { sign_in_provider: 'password' } } as any).firestore();
+  const other = testEnv.authenticatedContext('bob', usernameLogin('bob_login')).firestore();
   await assertSucceeds(member.doc('users/alice/private/settings').get());
   await assertSucceeds(guestAsAlice.doc('users/alice/private/settings').get());
   await assertFails(other.doc('users/alice/private/settings').get());
+});
+
+// ------------------------------------------------------------------
+// MC: only member credentials reach anything (firestore.rules isAuthenticated). Direct Firestore access, no API.
+// ------------------------------------------------------------------
+const usernameLogin = (name: string) => ({ email: `${name}@u.queerspace.invalid`, firebase: { sign_in_provider: 'password' } }) as any;
+const signIn = (provider: string, email?: string, identities: Record<string, unknown> = {}) =>
+  ({ ...(email ? { email } : {}), firebase: { sign_in_provider: provider, identities } }) as any;
+async function seedUsername(uid: string, name: string) {
+  await testEnv.withSecurityRulesDisabled((ctx) => ctx.firestore().doc(`usernames/${name}`).set({ uid, state: 'active' }));
+}
+
+/** One of everything alice may touch, with the registry saying `alice_login` is hers. */
+async function seedEverything() {
+  await testEnv.clearFirestore();
+  for (const uid of ['alice', 'bob', 'mallory']) await seedEligibleMember(uid);
+  await seedUsername('alice', 'alice_login');
+  await seedCommunityPost('p1', 'alice');
+  await seedEcho('e1', 'alice', 'advice');
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    const at = new Date();
+    await db.doc('conversations/c1').set({ participants: ['alice', 'bob'], createdAt: at, updatedAt: at, status: 'active' });
+    await db.doc('conversations/c1/messages/m1').set({ senderId: 'bob', text: 'hi', timestamp: at });
+    await db.doc('public_room_messages/r1').set({ authorId: 'bob', authorName: 'Bo', authorPronouns: 'they', text: 'hello', timestamp: at });
+    await db.doc('match_queue/bob').set(waitingEntry());
+    await db.doc('looking_for_posts/bob_friendship').set({ authorId: 'bob', intention: 'friendship', timestamp: at });
+    await db.doc('app_updates/u1').set({ status: 'published', title: 'New', publishedAt: at });
+    await db.doc('unsaid_my_replies/reply0001').set({ authorId: 'alice', postId: 'e1' });
+    await db.doc('support_threads/alice').set({ lastMessage: 'x', lastFrom: 'team', unreadForUser: true });
+    await db.doc('age_review_clearances/alice').set({ clearedBy: 'cha', clearedAt: at });
+  });
+}
+
+/** Operations that succeed for alice as a member. Each runs on a freshly seeded database. */
+const MEMBER_OPERATIONS: Record<string, (db: any) => Promise<unknown>> = {
+  'read own private settings': (db) => db.doc('users/alice/private/settings').get(),
+  'read another profile': (db) => db.doc('users/bob/public/profile').get(),
+  'list all profiles': (db) => db.collectionGroup('profile').where('profileComplete', '==', true).get(),
+  'read own rate limits': (db) => db.doc('rate_limits/alice').get(),
+  'read the public room': (db) => db.collection('public_room_messages').get(),
+  'read own room reaction': (db) => db.doc('public_room_messages/r1/reactions/alice').get(),
+  'read community posts': (db) => db.collection('community_posts').get(),
+  'read community replies': (db) => db.collection('community_posts/p1/replies').get(),
+  'read own like': (db) => db.doc('community_posts/p1/likes/alice').get(),
+  'read own stardust': (db) => db.doc('community_posts/p1/stardust/alice').get(),
+  'read stardust totals': (db) => db.doc('stardust_totals/bob').get(),
+  'read looking-for posts': (db) => db.collection('looking_for_posts').get(),
+  'read own looking-for stardust': (db) => db.doc('looking_for_posts/bob_friendship/stardust/alice').get(),
+  'read echoes': (db) => db.collection('unsaid').get(),
+  'read echo replies': (db) => db.collection('unsaid/e1/replies').get(),
+  'read own echo reaction': (db) => db.doc('unsaid/e1/reactions/alice').get(),
+  'read own echo flag': (db) => db.doc('unsaid/e1/flags/alice').get(),
+  'read own echo ownership': (db) => db.doc('unsaid_owners/e1').get(),
+  'read own reply pointer': (db) => db.doc('unsaid_my_replies/reply0001').get(),
+  'read echo notification settings': (db) => db.doc('echo_notifications/alice').get(),
+  'read echo notifications': (db) => db.collection('echo_notifications/alice/items').get(),
+  'read the chat': (db) => db.doc('conversations/c1').get(),
+  'read chat messages': (db) => db.collection('conversations/c1/messages').get(),
+  'read the match queue': (db) => db.doc('match_queue/bob').get(),
+  'read signals inbox': (db) => db.doc('signalsInbox/alice').get(),
+  'read support thread': (db) => db.doc('support_threads/alice').get(),
+  'read support messages': (db) => db.collection('support_threads/alice/messages').get(),
+  'read own suspension': (db) => db.doc('suspensions/alice').get(),
+  'read a published update': (db) => db.doc('app_updates/u1').get(),
+  'read own update marks': (db) => db.doc('app_update_reads/alice').get(),
+  'read own activity': (db) => db.doc('member_activity/alice').get(),
+  'read own age clearance': (db) => db.doc('age_review_clearances/alice').get(),
+  'change own profile': (db) => db.doc('users/alice/public/profile').update({ aboutMe: 'hi', updatedAt: new Date() }),
+  'change own private settings': (db) => db.doc('users/alice/private/settings').update({ blockedPartnerIds: ['x'], updatedAt: new Date() }),
+  'join the match queue': (db) => db.doc('match_queue/alice').set(waitingEntry()),
+  'send a chat message': (db) => db.collection('conversations/c1/messages').add({ senderId: 'alice', text: 'hey', timestamp: new Date() }),
+  'post in the public room': (db) => { const b = db.batch(); b.set(db.collection('public_room_messages').doc(), roomMessage('alice')); b.set(db.doc('rate_limits/alice'), { publicRoom: now() }, { merge: true }); return b.commit(); },
+  'post in the community': (db) => { const b = db.batch(); b.set(db.collection('community_posts').doc(), communityPost('alice')); b.set(db.doc('rate_limits/alice'), { communityPost: now() }, { merge: true }); return b.commit(); },
+  'delete own community post': (db) => db.doc('community_posts/p1').delete(),
+  'report someone': (db) => db.collection('reports').add({ reporterId: 'alice', targetId: 'bob', targetType: 'user', reason: 'rude', timestamp: new Date() }),
+  'send a suggestion': (db) => { const b = db.batch(); b.set(db.collection('suggestions').doc(), suggestion('alice')); b.set(db.doc('rate_limits/alice'), { suggestion: now() }, { merge: true }); return b.commit(); },
+  'message support': (db) => supportSend('alice', 'help', db),
+  'save echo notification settings': (db) => db.doc('echo_notifications/alice').set({ replies: true, milestones: false }),
+  'mark updates read': (db) => db.doc('app_update_reads/alice').set({ reads: {}, updatedAt: now() }),
+  'use the age clearance': (db) => db.doc('age_review_clearances/alice').delete(),
+};
+
+async function expectOperations(label: string, uid: string, token: any, allowed: boolean, before: () => Promise<unknown> = async () => {}) {
+  for (const [name, run] of Object.entries(MEMBER_OPERATIONS)) {
+    await seedEverything();
+    await before();
+    const attempt = run(testEnv.authenticatedContext(uid, token).firestore());
+    await (allowed ? assertSucceeds(attempt) : assertFails(attempt)).catch((error) => { throw new Error(`${label}: ${name}: ${error.message}`); });
+  }
+}
+const listAsGrandfathered = () => testEnv.withSecurityRulesDisabled((ctx) => ctx.firestore().doc('grandfatheredAccounts/alice').set({ reason: 'test' }));
+const listAsAdmin = () => testEnv.withSecurityRulesDisabled((ctx) => ctx.firestore().doc('admins/alice').set({ note: 'test' }));
+
+test('MC-01: a guest and a username member can use every member operation', async () => {
+  await expectOperations('guest', 'alice', signIn('anonymous'), true);
+  await expectOperations('username member', 'alice', usernameLogin('alice_login'), true);
+});
+
+test('MC-02: grandfathered accounts (password or Google) and the Google admin can too', async () => {
+  await expectOperations('grandfathered password', 'alice', signIn('password', 'old@gmail.com'), true, listAsGrandfathered);
+  await expectOperations('grandfathered Google', 'alice', signIn('google.com', 'old@gmail.com'), true, listAsGrandfathered);
+  await expectOperations('admin', 'alice', signIn('google.com', 'boss@gmail.com'), true, listAsAdmin);
+});
+
+test('MC-03: real-email, non-admin Google and other credential types can do none of them', async () => {
+  await expectOperations('new real-email password', 'alice', signIn('password', 'new@gmail.com'), false);
+  await expectOperations('non-admin Google', 'alice', signIn('google.com', 'new@gmail.com'), false);
+  await expectOperations('guest with a real email attached', 'alice', signIn('anonymous', 'new@gmail.com'), false);
+  await expectOperations('guest with a provider attached and no email', 'alice', signIn('anonymous', undefined, { 'google.com': ['1'] }), false);
+  await expectOperations('phone', 'alice', signIn('phone'), false);
+  await expectOperations('custom token', 'alice', signIn('custom'), false);
+});
+
+test('MC-04: a username account whose login email was changed, and a second uid holding the freed address, can do none of them', async () => {
+  await expectOperations('username account with a changed email', 'alice', signIn('password', 'moved@gmail.com'), false);
+  await expectOperations('unregistered internal address', 'alice', usernameLogin('nobody_here'), false);
+  await expectOperations('look-alike domain', 'alice', signIn('password', 'alice_login@u.queerspace.invalid.example.com'), false);
+  // mallory holds alice's address. Nothing of alice's, and nothing of mallory's own either.
+  await expectOperations('second uid with the freed address, acting as alice', 'mallory', usernameLogin('alice_login'), false);
+  const mallory = testEnv.authenticatedContext('mallory', usernameLogin('alice_login')).firestore();
+  await assertFails(mallory.doc('users/mallory/private/settings').get());
+  await assertFails(mallory.collection('public_room_messages').get());
+});
+
+test('MC-05: no client can read or change the grandfathered list, so nobody can add themselves', async () => {
+  await seedEverything();
+  await listAsAdmin();
+  for (const [uid, token] of [['bob', signIn('anonymous')], ['bob', signIn('password', 'new@gmail.com')], ['alice', signIn('google.com', 'boss@gmail.com')]] as const) {
+    const db = testEnv.authenticatedContext(uid, token).firestore();
+    await assertFails(db.doc(`grandfatheredAccounts/${uid}`).set({ reason: 'me' }));
+    await assertFails(db.doc(`grandfatheredAccounts/${uid}`).get());
+    await assertFails(db.collection('grandfatheredAccounts').get());
+  }
 });

@@ -38,6 +38,7 @@ export function validateUsername(value) {
   if (!/^[a-z0-9_.]+$/.test(key)) return { ok: false, reason: 'invalid_format' };
   if (key.startsWith('.') || key.endsWith('.') || key.includes('..')) return { ok: false, reason: 'invalid_format' };
   if (!/[a-z0-9]/.test(key)) return { ok: false, reason: 'invalid_format' };
+  if (/^__.*__$/.test(key)) return { ok: false, reason: 'invalid_format' }; // Firestore keeps these document ids for itself
   if (RESERVED.has(key) || RESERVED.has(key.replace(/[._]/g, ''))) return { ok: false, reason: 'reserved' };
   return { ok: true, key };
 }

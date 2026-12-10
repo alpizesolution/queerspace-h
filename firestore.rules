@@ -6,12 +6,38 @@ service cloud.firestore {
     // GLOBAL HELPER FUNCTIONS
     // ====================================================
 
+    // WHO COUNTS AS A MEMBER. Firebase will authenticate whatever sign-in it is given, including a brand-new email/password
+    // account on a real address, so "signed in" is not enough. Every grant below starts at isAuthenticated(), which also requires
+    // one of the four credential kinds here. api/_lib.js assertMemberCredential() is the same decision for the API; keep them
+    // identical. A test fails if any allow rule can pass without isAuthenticated().
     function isAuthenticated() {
-      return request.auth != null;
+      return request.auth != null
+        && (isGuestCredential() || isUsernameCredential() || isAdmin() || isGrandfathered());
+    }
+
+    // A guest: anonymous sign-in with nothing attached to it.
+    function isGuestCredential() {
+      return request.auth.token.firebase.sign_in_provider == 'anonymous'
+        && !('email' in request.auth.token)
+        && request.auth.token.firebase.get('identities', {}).size() == 0;
+    }
+
+    // A username member: the internal address AND the registry saying that username belongs to this very uid. Holding the address
+    // alone is not enough, because Firebase frees it if its owner's login email is ever changed.
+    function isUsernameCredential() {
+      let email = request.auth.token.get('email', '');
+      return email.matches('^[a-z0-9_.]{3,20}@u[.]queerspace[.]invalid$')
+        && get(/databases/$(database)/documents/usernames/$(email.split('@')[0])).data.uid == request.auth.uid;
+    }
+
+    // Accounts that existed before usernames, listed one by one by uid. The records are created by hand in the Firebase Console
+    // (no client and no API writes them), so a new account can never qualify by looking like an old one.
+    function isGrandfathered() {
+      return exists(/databases/$(database)/documents/grandfatheredAccounts/$(request.auth.uid));
     }
 
     function isOwner(userId) {
-      return isAuthenticated() && request.auth.uid == userId;
+      return request.auth != null && request.auth.uid == userId && isAuthenticated();
     }
 
     // Role Escalation Defense: Client-writable documents MUST NOT contain 'role', 'isAdmin', or 'isModerator'
@@ -47,8 +73,9 @@ service cloud.firestore {
 
     // Admins sign in with Google and have a doc at admins/{uid}, which can only be
     // created by hand in the Firebase Console. Anonymous accounts are never admins.
+    // It does not call isAuthenticated(): being an admin is itself one of the member credentials (and rules have a budget).
     function isAdmin() {
-      return isAuthenticated()
+      return request.auth != null
         && request.auth.token.firebase.sign_in_provider == 'google.com'
         && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
     }
@@ -62,12 +89,13 @@ service cloud.firestore {
     // Self-reported birthday stays private; this is an access gate, not identity verification.
     function isAgeEligible(userId) {
       let p = /databases/$(database)/documents/users/$(userId)/private/settings;
-      return exists(p) && get(p).data.birthDate is timestamp
+      // No exists() first: get() of a missing document is refused anyway, and a request may only read 10 documents.
+      return get(p).data.birthDate is timestamp
         && get(p).data.birthDate <= request.time - duration.value(6575, 'd');
     }
     function isProfileComplete(userId) {
       let p = /databases/$(database)/documents/users/$(userId)/public/profile;
-      return exists(p) && get(p).data.get('profileComplete', false) == true;
+      return get(p).data.get('profileComplete', false) == true;
     }
     function isEligibleMember(userId) { return isAgeEligible(userId) && isProfileComplete(userId); }
 
@@ -135,7 +163,9 @@ service cloud.firestore {
     }
 
     match /admins/{userId} {
-      allow read: if isOwner(userId);
+      // Deliberately not isOwner(): /admin must be able to tell any signed-in Google account that it is not an admin. It reveals
+      // only whether the caller's own uid is listed. This is the single grant that does not require a member credential.
+      allow read: if request.auth != null && request.auth.uid == userId;
       allow write: if false;
     }
 
@@ -487,7 +517,6 @@ service cloud.firestore {
     function isGenuineRoomQuote(q) {
       return isValidRoomQuote(q)
         && !q.id.matches('.*/.*')
-        && exists(roomMessagePath(q.id))
         && get(roomMessagePath(q.id)).data.authorName == q.author
         && (get(roomMessagePath(q.id)).data.text.size() > 140
             ? q.text.size() == 140
@@ -553,15 +582,15 @@ service cloud.firestore {
       // Messages never change, except for reaction counters: +1 on one counter alongside a new
       // reactions/{uid} marker of that type (one reaction per person), or -1 when removing it.
       // Counters start missing (counted as 0). Keep the types in sync with ROOM_REACTIONS.
-      allow update: if isAuthenticated()
+      allow update: if (bumpsOnly('heart') || bumpsOnly('laugh') || bumpsOnly('hug') || bumpsOnly('fire') || bumpsOnly('cry'))
+        && isAuthenticated()
         && isEligibleMember(request.auth.uid)
         && !isSuspended()
-        && (bumpsOnly('heart') || bumpsOnly('laugh') || bumpsOnly('hug') || bumpsOnly('fire') || bumpsOnly('cry'))
         && !exists(roomReactionPath(messageId))
         && getAfter(roomReactionPath(messageId)).data.type in request.resource.data.diff(resource.data).affectedKeys();
-      allow update: if isAuthenticated()
+      allow update: if (dropsOnly('heart') || dropsOnly('laugh') || dropsOnly('hug') || dropsOnly('fire') || dropsOnly('cry'))
+        && isAuthenticated()
         && isEligibleMember(request.auth.uid)
-        && (dropsOnly('heart') || dropsOnly('laugh') || dropsOnly('hug') || dropsOnly('fire') || dropsOnly('cry'))
         && get(roomReactionPath(messageId)).data.type in request.resource.data.diff(resource.data).affectedKeys()
         && !existsAfter(roomReactionPath(messageId));
 
@@ -637,9 +666,9 @@ service cloud.firestore {
       // Appreciation is Stardust (stardustCount and the stardust/{uid} docs), written only by /api/stardust with the Admin SDK.
       // No client update may touch stardustCount: every rule below moves exactly one named counter (counterMoves).
       // Reply: +1, written in the same batch as the reply (checked on the reply doc).
-      allow update: if isAuthenticated() && isEligibleMember(request.auth.uid) && !isSuspended() && counterMoves('replyCount', 1) && slowMode('communityReply', 5);
+      allow update: if counterMoves('replyCount', 1) && isAuthenticated() && isEligibleMember(request.auth.uid) && !isSuspended() && slowMode('communityReply', 5);
       // Admin removing a reply: -1.
-      allow update: if isAdmin() && counterMoves('replyCount', -1);
+      allow update: if counterMoves('replyCount', -1) && isAdmin();
 
       allow delete: if isAuthenticated() && (request.auth.uid == resource.data.authorId || isAdmin());
 
@@ -701,7 +730,7 @@ service cloud.firestore {
     function lookingForAgeMatches(age) {
       let p = /databases/$(database)/documents/users/$(request.auth.uid)/private/settings;
       return age is int && age >= 18 && age <= 99
-        && exists(p) && get(p).data.birthDate is timestamp
+        && get(p).data.birthDate is timestamp
         && get(p).data.birthDate <= request.time - duration.value(age * 365, 'd')
         && get(p).data.birthDate > request.time - duration.value((age + 1) * 366, 'd');
     }
@@ -944,36 +973,36 @@ service cloud.firestore {
 
       // A reaction: +1 on one reaction counter alongside a new reactions/{uid} doc of that type.
       // Counters added after launch (felt, strong, proud, cry) start missing and count from 0.
-      allow update: if isAuthenticated()
+      allow update: if (bumpsOnly('hugs') || bumpsOnly('same') || bumpsOnly('felt') || bumpsOnly('strong') || bumpsOnly('proud')
+            || bumpsOnly('cry'))
+        && isAuthenticated()
         && isEligibleMember(request.auth.uid)
         && !isSuspended()
-        && (bumpsOnly('hugs') || bumpsOnly('same') || bumpsOnly('felt') || bumpsOnly('strong') || bumpsOnly('proud')
-            || bumpsOnly('cry'))
         && !exists(/databases/$(database)/documents/unsaid/$(postId)/reactions/$(request.auth.uid))
         && getAfter(/databases/$(database)/documents/unsaid/$(postId)/reactions/$(request.auth.uid)).data.type
              in request.resource.data.diff(resource.data).affectedKeys();
 
       // A flag: +1 on 'flags' alongside a new flags/{uid} doc.
-      allow update: if isAuthenticated()
+      allow update: if bumpsOnly('flags')
+        && isAuthenticated()
         && isEligibleMember(request.auth.uid)
         && !isSuspended()
-        && bumpsOnly('flags')
         && !exists(/databases/$(database)/documents/unsaid/$(postId)/flags/$(request.auth.uid))
         && existsAfter(/databases/$(database)/documents/unsaid/$(postId)/flags/$(request.auth.uid));
 
       // Admin restore: clear the flags on a post that was wrongly hidden.
-      allow update: if isAdmin()
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['flags'])
-        && request.resource.data.flags == 0;
+      allow update: if request.resource.data.diff(resource.data).affectedKeys().hasOnly(['flags'])
+        && request.resource.data.flags == 0
+        && isAdmin();
 
       // A reply (Need Advice and Uplift only): replyCount +1, in the same batch as the reply itself, its private owner record and
       // the member's slow-mode stamp. `lastReply` names the reply, so the counter cannot move without a real, new reply.
-      allow update: if isAuthenticated()
+      allow update: if request.resource.data.diff(resource.data).affectedKeys().hasOnly(['replyCount', 'lastReply'])
+        && request.resource.data.replyCount == resource.data.get('replyCount', 0) + 1
+        && resource.data.kind in unsaidReplyKinds()
+        && isAuthenticated()
         && isEligibleMember(request.auth.uid)
         && !isSuspended()
-        && resource.data.kind in unsaidReplyKinds()
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['replyCount', 'lastReply'])
-        && request.resource.data.replyCount == resource.data.get('replyCount', 0) + 1
         && validReplyId(request.resource.data.lastReply)
         && !exists(unsaidReplyPath(postId, request.resource.data.lastReply))
         && existsAfter(unsaidReplyPath(postId, request.resource.data.lastReply))
@@ -982,11 +1011,11 @@ service cloud.firestore {
 
       // Taking a reply back: replyCount -1, in the same batch that deletes that reply and its owner record. Only the member who
       // wrote it (the owner record says so) can do this, or a moderator.
-      allow update: if isAuthenticated()
-        && resource.data.kind in unsaidReplyKinds()
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['replyCount', 'lastReply'])
-        && resource.data.get('replyCount', 0) > 0
+      allow update: if request.resource.data.diff(resource.data).affectedKeys().hasOnly(['replyCount', 'lastReply'])
         && request.resource.data.replyCount == resource.data.get('replyCount', 0) - 1
+        && resource.data.get('replyCount', 0) > 0
+        && resource.data.kind in unsaidReplyKinds()
+        && isAuthenticated()
         && validReplyId(request.resource.data.lastReply)
         && exists(unsaidReplyPath(postId, request.resource.data.lastReply))
         && !existsAfter(unsaidReplyPath(postId, request.resource.data.lastReply))
@@ -1149,7 +1178,6 @@ service cloud.firestore {
           && request.resource.data.postId is string
           && request.resource.data.postId.matches('^[A-Za-z0-9_-]{1,64}$')
           // It is about one of the writer's own Echoes, and says that Echo's real category.
-          && exists(unsaidPath(request.resource.data.postId))
           && get(unsaidOwnerPath(request.resource.data.postId)).data.authorId == userId
           && request.resource.data.kind == get(unsaidPath(request.resource.data.postId)).data.kind
           && (
@@ -1160,7 +1188,6 @@ service cloud.firestore {
               && request.resource.data.kind in unsaidReplyKinds()
               && validReplyId(request.resource.data.replyId)
               && notificationId == 'reply_' + request.resource.data.replyId
-              && exists(unsaidReplyPath(request.resource.data.postId, request.resource.data.replyId))
               && get(unsaidReplyPath(request.resource.data.postId, request.resource.data.replyId)).data.createdAt == request.resource.data.eventAt
               && get(unsaidReplyOwnerPath(request.resource.data.replyId)).data.authorId != userId
               && request.resource.data.preview is string
@@ -1461,11 +1488,16 @@ service cloud.firestore {
     match /matchPrefs/{userId} {
       allow read, write: if false;
     }
-    // Member usernames (see api/_account.js). Server-only: no client can read or write the registry, and nothing here grants access to anything.
+    // Member usernames (see api/_account.js). Server-only: no client can read or write the registry. isUsernameCredential() reads it.
     match /usernames/{key} {
       allow read, write: if false;
     }
     match /usernameOwners/{userId} {
+      allow read, write: if false;
+    }
+
+    // The pre-username accounts that keep access (see isGrandfathered). Console only.
+    match /grandfatheredAccounts/{userId} {
       allow read, write: if false;
     }
 

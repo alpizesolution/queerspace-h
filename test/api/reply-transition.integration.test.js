@@ -57,7 +57,7 @@ const snapshot = async (env) => {
 
 /** The batch the client sends to reply, with or without the pointer. */
 function replyBatch(env, replyId, { pointer }) {
-  const fs_ = env.authenticatedContext('bob').firestore();
+  const fs_ = env.authenticatedContext('bob', { firebase: { sign_in_provider: 'anonymous' } }).firestore();
   const b = fs_.batch();
   b.set(fs_.doc(`unsaid/echo-tr-0001/replies/${replyId}`), { text: 'a new reply', createdAt: ts() });
   b.set(fs_.doc(`unsaid_reply_owners/${replyId}`), { authorId: 'bob', postId: 'echo-tr-0001' });
@@ -69,7 +69,7 @@ function replyBatch(env, replyId, { pointer }) {
 
 /** The batch the client sends to delete the member's own reply. */
 function deleteBatch(env, replyId, { deleteOwner, deletePointer }) {
-  const fs_ = env.authenticatedContext('bob').firestore();
+  const fs_ = env.authenticatedContext('bob', { firebase: { sign_in_provider: 'anonymous' } }).firestore();
   const b = fs_.batch();
   b.delete(fs_.doc(`unsaid/echo-tr-0001/replies/${replyId}`));
   if (deleteOwner) b.delete(fs_.doc(`unsaid_reply_owners/${replyId}`));

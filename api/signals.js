@@ -2,6 +2,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { getApps, initializeApp, cert } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { FieldValue, Timestamp, getFirestore } from 'firebase-admin/firestore';
+import { assertMemberCredential } from './_lib.js';
 import { createRequestHandlers } from './_requests.js';
 import { isEligibleMember } from './_adult.js';
 import { profileView } from './_profiles.js';
@@ -164,6 +165,7 @@ export default async function handler(req, res) {
     const decoded = await getAuth(app).verifyIdToken(match[1], true);
     const uid = decoded.uid;
     const db = getFirestore(app);
+    await assertMemberCredential(db, decoded);
     if (req.method === 'GET') {
       const view = req.query?.view || new URL(req.url || '/api/signals', 'http://localhost').searchParams.get('view');
       // No view means the invitations list, as always. A view this server does not know is an error, never that list, so a

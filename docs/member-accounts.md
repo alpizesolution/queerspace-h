@@ -10,16 +10,75 @@ Two completely separate sign-in systems:
 Members never see Google sign-in, and a username login can never be an administrator: admin status needs a Google sign-in token *and* the
 `admins/{uid}` document, exactly as before. `src/components/AuthBoundaries.test.ts` and the rules tests `UN-01..03` enforce this.
 
+## Who counts as a member (enforced on the server)
+
+Firebase authenticates whatever it is given, including a new Email/Password account on a Gmail address made by calling Firebase directly. So
+being signed in is **not** enough. `isAuthenticated()` in `firestore.rules` (behind every grant) and `isMemberCredential()` in `api/_lib.js`
+(behind every endpoint) accept exactly four things:
+
+| Kind | Condition |
+|---|---|
+| Guest | anonymous sign-in with no email and no provider attached |
+| Username member | login `<username>@u.queerspace.invalid` **and** `usernames/<username>.uid` is this uid |
+| Administrator | Google sign-in **and** `admins/{uid}` |
+| Grandfathered | `grandfatheredAccounts/{uid}` exists |
+
+Everything else gets `permission-denied` from Firestore and `403 not_allowed` from the API. The one grant outside this is reading your own
+`admins/{uid}`, so `/admin` can tell a Google account it is not an admin. `api/account.js` does not require membership (it runs before a name is
+registered) and applies its own stricter check. A signed-in account that is refused, on a device with no saved profile, sees the retry screen
+with a **Sign out** button.
+
+Covered by `test/api/member-credential.test.js` (every `allow` rule and every handler), `test/api/member-credential.integration.test.js` (real
+sign-ins, direct Firestore, the API, the takeover below) and the rules tests `MC-01..05`. To run the whole rules suite as another kind of
+member: `RULES_PERSONA=username` or `RULES_PERSONA=grandfathered` (the default persona is a guest).
+
+### What this does not prevent
+
+Firebase still lets a modified client create a real-email account, or move a signed-in account's login email (`verifyBeforeUpdateEmail`; tested
+against a throwaway project with email enumeration protection on). The address is then stored **in Firebase Auth**. It gets no access, and the
+audit reports it. Preventing the storage itself would need Identity Platform blocking functions or turning off Email/Password sign-up, and the
+first does not cover every path; neither is part of this release.
+
+If a member moves their own login email, they lose access, and Firebase frees the internal address. Somebody else can then register it in
+Firebase, but **ownership in `usernames/` never moves**, so they get nothing under that name. The original member can no longer sign in with the
+username; putting that right is a manual job for the project owner.
+
+## Grandfathered accounts
+
+`grandfatheredAccounts/{uid}` lists, one uid at a time, accounts that existed before usernames and would otherwise lose their data. No client
+and no API writes it: the project owner creates each document by hand in the Firebase Console, like `admins/`. The document's fields are not read
+(record why, for example `reason: legacy email member`; never the email address). A real email on its own never qualifies.
+
+| Existing category | Treatment |
+|---|---|
+| Email/Password member with data | list it |
+| Non-admin Google account with a completed profile | list it |
+| Email/Password accounts with no data (apparent team tests) | not listed |
+| Non-admin Google accounts with no profile | not listed |
+| Guests, the administrator | need nothing |
+
+Only accounts created before `GRANDFATHER_CUTOFF` (`scripts/audit-member-credentials.mjs`) belong on the list.
+
+## Checking for problems (read-only)
+
+```
+GCLOUD_ACCESS_TOKEN="$(gcloud auth print-access-token)" node scripts/audit-member-credentials.mjs --project <projectId>
+```
+
+Reports username accounts whose login email changed, internal addresses held by another account, unlisted real-email accounts, unexpected
+providers, registry mismatches and bad grandfather records. It changes nothing. Exit code 2 means something was found.
+
 ## Legacy email accounts
 
-A few members saved their account with their own email address and a password before usernames existed. They are kept exactly as they are:
+A few members saved their account with their own email address and a password before usernames existed. Once listed as grandfathered (below)
+they are kept exactly as they are:
 
 - **Sign In** accepts "Username or email". An address signs in directly as that Firebase account (same uid). Errors are the same generic ones.
 - Settings shows **Saved with email** (never the address) with **Change password**. They are not guests and are never offered a username.
 - Nothing migrates them, and **no new account can be created with an email**: Create account only takes a username.
 - `/api/account` refuses them. It serves only guests and username logins; Google, email and every other sign-in get 403.
 
-There is no member sign-in for Google. A non-administrator account that has Google linked keeps working on a device that still holds its
+There is no member sign-in for Google. A grandfathered non-administrator Google account keeps working on a device that still holds its
 session, but has no way to sign in on a new one; deciding what to do for those is still open.
 
 ## Never overwriting a profile that has not been read
@@ -68,8 +127,8 @@ an account and cannot be brought back, offers "Create an account instead", and n
 ## Username reservation (`api/account.js`, `api/_account.js`)
 
 Server-only collections `usernames/{key}` and `usernameOwners/{uid}` (rules deny every client read and write). Firebase Auth is the final judge of
-"taken"; the registry adds server-side format and reserved-word enforcement, makes a claim visible before the link, and remembers who holds what.
-**It is not an authorization mechanism: nothing is allowed or denied because of it.**
+"taken" for a new login; the registry adds server-side format and reserved-word enforcement, makes a claim visible before the link, and records
+who owns what. **Ownership is permanent and decides access**: a username login is a member only if the registry names that uid.
 
 1. `reserve`: validates (3-20 of `a-z 0-9 _ .`, lowercase, no leading/trailing/doubled dot, not reserved) and records a *pending* claim in a transaction.
 2. The app links the password to the guest account.
@@ -78,7 +137,7 @@ Server-only collections `usernames/{key}` and `usernameOwners/{uid}` (rules deny
 | Failure | Result |
 |---|---|
 | link refused (taken, weak password...) | the app settles; claim released |
-| app closed after reserving | claim stays pending; the next person who asks, once it is older than 10 minutes **and** Firebase shows it was never linked, gets it |
+| app closed after reserving | claim stays pending; the next person who asks gets it once it is older than 10 minutes **and** that account still has no sign-in at all |
 | link succeeded but the reply was lost | the account works. A newcomer asking for the name is told it is **taken** (the server checks Firebase before ever reusing a claim, and promotes it to active), at any age of the claim |
 | unknown outcome (timeout) | the app reloads the user to see what Firebase holds, then settles; if even that fails a reminder (`queerspace_username_settle`) is kept and the next start settles it |
 | a modified client links a name without reserving | `settle` registers it if free and valid, otherwise reports it; nothing is unlinked |
@@ -91,12 +150,13 @@ part of an email address (which is how Firebase stores the login).
 Already in place in the production project (`queerkscape`): **Anonymous**, **Email/Password** and **Google** sign-in are enabled, and
 **Email enumeration protection** is on. Leave them as they are.
 
-1. **Authentication -> Settings -> Password policy:** require a minimum length of **8**, in "require" mode so a modified client cannot set a
-   weaker one. Leave **force upgrade on sign-in off**, so a legacy member with a shorter password is not locked out. No composition rules.
-2. Publish the updated `firestore.rules` (adds deny-all rules for `usernames` and `usernameOwners`), as described in
-   `docs/deploying-firebase.md`.
-3. Release the site to Cloud Run `queerspace-production`, as described in the same page.
+In this order, because publishing the rules before the list exists would lock the grandfathered members out:
 
-**Verify in a throwaway Firebase project, not production** (creating a test user in production would modify production data): with enumeration
-protection on, a signed-in Email/Password user calling `updateEmail` should be refused (`auth/operation-not-allowed`). The emulator does not model this
-policy, so it cannot be proven in the automated tests; `AuthBoundaries.test.ts` instead guarantees the app contains no call that changes a login address.
+1. Run the audit above (read-only) and confirm the uids to grandfather.
+2. Create `grandfatheredAccounts/{uid}` for each, in the Firebase Console. The current rules ignore it.
+3. **Authentication -> Settings -> Password policy:** require a minimum length of **8**, in "require" mode so a modified client cannot set a
+   weaker one. Leave **force upgrade on sign-in off**, so a legacy member with a shorter password is not locked out. No composition rules.
+4. Publish the updated `firestore.rules`, as described in `docs/deploying-firebase.md`.
+5. Release the site and API to Cloud Run `queerspace-production`, as described in the same page. Until then the old API accepts any sign-in,
+   so do this straight after step 4.
+6. Run the audit again.

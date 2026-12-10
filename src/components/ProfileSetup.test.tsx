@@ -85,6 +85,17 @@ test('the gate shows the form when the account has been checked, a wait screen w
   assert.ok(screen.getByLabelText('Display name'));
 });
 
+test('a signed-in account gets a Sign out button on the retry screen, so a refused sign-in is never a dead end; a guest does not', () => {
+  const props = { prefs, onSave: async () => {} };
+  const { rerender } = render(<ProfileSetupGate {...props} load="failed" />);
+  assert.equal(screen.queryByRole('button', { name: 'Sign out' }), null);
+  let signedOut = 0;
+  rerender(<ProfileSetupGate {...props} load="failed" onSignOut={() => { signedOut++; }} />);
+  fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+  assert.equal(signedOut, 1);
+  assert.match(read('src/App.tsx'), /onSignOut=\{kind === 'guest' \|\| kind === 'none' \? undefined/);
+});
+
 test('the app is guarded as a whole: with no saved profile, nothing but the setup screen is rendered, and no sign-in method was added', () => {
   const app = read('src/App.tsx');
   assert.match(app, /const profileSetupRequired = !ageGateOpen && !ageRestricted && userPrefs\.profileComplete !== true;/);

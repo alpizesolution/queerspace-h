@@ -13,7 +13,7 @@ export default async function handler(req, res) {
     return send(res, 405, { error: 'method_not_allowed' });
   }
   try {
-    const { uid, decoded, db } = await authenticate(req);
+    const { uid, decoded, db } = await authenticate(req, { requireMember: false });
     // Only a guest ("anonymous") or a username login ("password", checked against the account below) has business here.
     const provider = decoded.firebase?.sign_in_provider;
     if (provider !== 'anonymous' && provider !== 'password') throw new HttpError(403, 'not_allowed');

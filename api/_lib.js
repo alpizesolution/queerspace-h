@@ -2,6 +2,7 @@
 import { getApps, initializeApp, cert } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { Timestamp, getFirestore } from 'firebase-admin/firestore';
+import { USERNAME_DOMAIN } from './_username.js';
 
 export const MINIMUM_AGE = 18;
 
@@ -32,13 +33,40 @@ export class HttpError extends Error {
   }
 }
 
-/** Verifies the Firebase ID token from the Authorization header. */
-export async function authenticate(req) {
+const INTERNAL_LOGIN = new RegExp(`^([a-z0-9_.]{3,20})@${USERNAME_DOMAIN.replaceAll('.', '\\.')}$`);
+
+/**
+ * Whether a verified ID token belongs to a QUEERSPACE member. The same decision as firestore.rules isAuthenticated(); keep them identical:
+ * a guest with nothing attached, a username whose registry entry names this uid, a listed administrator signed in with Google, or an
+ * account listed in grandfatheredAccounts/{uid}. A real email address on its own never qualifies.
+ */
+export async function isMemberCredential(db, decoded) {
+  const { uid } = decoded;
+  const provider = decoded.firebase?.sign_in_provider;
+  const email = typeof decoded.email === 'string' ? decoded.email : '';
+  if (provider === 'anonymous' && !email && Object.keys(decoded.firebase?.identities ?? {}).length === 0) return true;
+  const username = INTERNAL_LOGIN.exec(email)?.[1];
+  if (username && (await db.doc(`usernames/${username}`).get()).data()?.uid === uid) return true;
+  if (provider === 'google.com' && (await db.doc(`admins/${uid}`).get()).exists) return true;
+  return (await db.doc(`grandfatheredAccounts/${uid}`).get()).exists;
+}
+
+export async function assertMemberCredential(db, decoded) {
+  if (!(await isMemberCredential(db, decoded))) throw new HttpError(403, 'not_allowed');
+}
+
+/**
+ * Verifies the Firebase ID token from the Authorization header, and that it is a member credential. Only the username endpoint turns
+ * the member check off: it runs before a username is registered, and applies its own, stricter check (assertUsernameAccount).
+ */
+export async function authenticate(req, { requireMember = true } = {}) {
   const match = /^Bearer (.+)$/.exec(req.headers?.authorization || '');
   if (!match) throw new HttpError(401, 'unauthenticated');
   const app = getAdminApp();
   const decoded = await getAuth(app).verifyIdToken(match[1], true);
-  return { uid: decoded.uid, decoded, db: getFirestore(app) };
+  const db = getFirestore(app);
+  if (requireMember) await assertMemberCredential(db, decoded);
+  return { uid: decoded.uid, decoded, db };
 }
 
 /** Same rule as firestore.rules isAdmin(): Google sign-in plus an admins/{uid} document. */
