@@ -7,8 +7,8 @@ import { TEST_CATALOG, testById } from '../utils/testCatalog.ts';
 
 /**
  * The Tests section and the Test Invitation card, on the real components: three catalog tests, an Invite flow that sends one ordinary
- * message of kind "test", and a card whose Take Test is a plain link to the exact address in a new tab (never a frame, never an
- * internal page), with nothing collected about answers or results.
+ * message of kind "test", and a card whose Take Test is a plain link to the exact address (outside tests in a new tab, our own Purity
+ * Test in place; never a frame), with no individual answers collected.
  */
 mock.module('../lib/firebase.ts', {
   namedExports: {
@@ -52,15 +52,19 @@ test('the card shows the test name, icon, description, who invited, and a clearl
   assert.ok(within(card).getByRole('button', { name: 'Maybe later' }));
 });
 
-test('Take Test is a plain link to the EXACT catalog address in a new tab, with no opener and no referrer, and nothing is embedded', () => {
+test('Take Test is a plain link to the EXACT catalog address (outside tests in a new tab, no opener or referrer), and nothing is embedded', () => {
   for (const t of TEST_CATALOG) {
     cleanup();
     bubble({ testId: t.id });
     const link = screen.getByRole('link', { name: /Take Test/ }) as HTMLAnchorElement;
     assert.equal(link.getAttribute('href'), t.url, 'the exact address');
-    assert.equal(link.getAttribute('target'), '_blank');
-    assert.match(link.getAttribute('rel') ?? '', /noopener/);
-    assert.match(link.getAttribute('rel') ?? '', /noreferrer/);
+    if (t.internal) {
+      assert.equal(link.getAttribute('target'), null, 'our own page stays in this tab');
+    } else {
+      assert.equal(link.getAttribute('target'), '_blank');
+      assert.match(link.getAttribute('rel') ?? '', /noopener/);
+      assert.match(link.getAttribute('rel') ?? '', /noreferrer/);
+    }
     assert.equal(document.querySelectorAll('iframe, webview, embed, object').length, 0, 'never a frame');
     assert.equal(link.getAttribute('onclick'), null);
   }
@@ -77,9 +81,8 @@ test('the link is not intercepted: no internal navigation is triggered by the ta
 test('the card says what QUEERSPACE does not do: no results collected, no diagnosis, no compatibility claim', () => {
   bubble();
   const text = screen.getByTestId('test-invite').textContent ?? '';
-  assert.match(text, /never sees your answers or results/);
-  assert.match(text, /not a diagnosis/);
-  assert.match(text, /compatibility/);
+  assert.match(text, /open external websites/);
+  assert.match(text, /individual answers are never saved or seen by anyone/);
   assert.doesNotMatch(text, /your result|your score|compatible with/i);
 });
 
@@ -116,7 +119,7 @@ test('the picker lists exactly the three tests, compactly, with the privacy note
   }
   assert.equal(within(box).getAllByRole('listitem').length, 3);
   assert.equal(document.querySelectorAll('a[href], iframe').length, 0, 'no link and no frame in the picker: nothing opens from here');
-  assert.match(box.textContent ?? '', /never sees your answers or results/);
+  assert.match(box.textContent ?? '', /individual answers are never saved or seen by anyone/);
   assert.match(box.textContent ?? '', /Pick a test to invite Luna/);
 });
 

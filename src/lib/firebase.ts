@@ -161,12 +161,12 @@ export async function ensureAnonymousAuth(): Promise<User | null> {
   }
 }
 
-/** Forgets the profile this device holds for the previous member (profile, blocked list, onboarding marks), so an account that signs in starts from its own cloud copy. */
+/** Forgets the profile this device holds for the previous member (profile, blocked list, onboarding marks, Purity Test score), so an account that signs in starts from its own cloud copy. */
 export function forgetMemberOnThisDevice(): void {
   try {
     const store = window.localStorage;
     for (const key of Object.keys(store)) {
-      if (/^(queerspace|hiraya|vespera)_(user_prefs|blocked_ids|age_restricted|age_review_requested|onboarding|username_settle)/.test(key)) store.removeItem(key);
+      if (/^(queerspace|hiraya|vespera)_(user_prefs|blocked_ids|age_restricted|age_review_requested|onboarding|username_settle|sapphic_purity_result)/.test(key)) store.removeItem(key);
     }
   } catch { /* storage may be blocked; the new session is still separate */ }
 }
