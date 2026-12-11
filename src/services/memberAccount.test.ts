@@ -141,6 +141,41 @@ test('a timeout and an unreachable user record leave a reminder, and the next st
   assert.equal(settles, 1, 'ordinary starts do nothing');
 });
 
+test('live updates are paused around the credential change and resumed once, whatever the outcome', async () => {
+  const dropped = async () => { throw Object.assign(new Error('network'), { code: 'auth/network-request-failed' }); };
+  const cases: { name: string; link: unknown; reload?: () => Promise<void>; expected: string }[] = [
+    { name: 'success', link: async (u: FakeUser, c: unknown) => { linked(u, cred(c).email); return { user: u }; }, expected: 'ok' },
+    { name: 'refused', link: async () => { throw Object.assign(new Error('taken'), { code: 'auth/email-already-in-use' }); }, expected: 'username-taken' },
+    { name: 'connection lost', link: dropped, expected: 'unavailable' },
+    { name: 'record unreachable', link: dropped, reload: async () => { throw new Error('offline'); }, expected: 'unconfirmed' },
+    { name: 'record never answers', link: dropped, reload: () => new Promise<void>(() => {}), expected: 'unconfirmed' },
+  ];
+  for (const c of cases) {
+    const user = guest(); if (c.reload) user.reload = c.reload;
+    const steps: string[] = [];
+    const out = await createMemberAccount(authOf(user), 'moonuser92', 'correct horse battery', 'correct horse battery', {
+      post: async (body) => { steps.push(String(body.action)); return reply(200); },
+      storage: memStore(), reloadTimeoutMs: 10,
+      link: (async (...args: [FakeUser, unknown]) => { steps.push('link'); return (c.link as (...a: unknown[]) => unknown)(...args); }) as never,
+      listeners: { hold: async () => { steps.push('hold'); }, release: async () => { steps.push('release'); } },
+    });
+    assert.equal(out.ok ? 'ok' : out.reason, c.expected, c.name);
+    assert.deepEqual(steps.slice(0, 3), ['reserve', 'hold', 'link'], `${c.name}: paused before the credential changes`);
+    assert.equal(steps.at(-1), 'release', `${c.name}: resumed after everything else`);
+    assert.equal(steps.filter((s) => s === 'release').length, 1, c.name);
+  }
+});
+
+test('a pause or resume that fails never changes the outcome of creating the account', async () => {
+  const user = guest();
+  const out = await createMemberAccount(authOf(user), 'moonuser92', 'correct horse battery', 'correct horse battery', {
+    post: api(reply(200)).post, storage: memStore(),
+    link: (async (u: FakeUser, c: unknown) => { linked(u, cred(c).email); return { user: u }; }) as never,
+    listeners: { hold: async () => { throw new Error('no database'); }, release: async () => { throw new Error('no database'); } },
+  });
+  assert.deepEqual(out, { ok: true, username: 'moonuser92' });
+});
+
 test('sign in uses the internal address and succeeds only for a member; every wrong answer is the same generic one', async () => {
   let sent = '';
   const member = guest('uid-A'); linked(member, 'moonuser92@u.queerspace.invalid');

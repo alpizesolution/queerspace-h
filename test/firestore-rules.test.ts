@@ -2127,11 +2127,13 @@ test('LF-05: New posts are limited to one a minute, and a suspended member canno
 });
 
 test('LF-06: Only the author edits a post, and identity, intention and first-posted time never change', async () => {
-  await seedLfPost('alice', 'friendship', { age: 30, flair: 'Masc × Femme' });
+  // Already edited once, long ago. "No stamp" must be tried against an old stamp: straight after a real edit, the two
+  // writes can read the same server clock value, and the leftover stamp then looks current.
+  await seedLfPost('alice', 'friendship', { age: 30, flair: 'Masc × Femme', updatedAt: new Date('2026-01-01T00:00:00Z') });
   const path = `looking_for_posts/${lfId('alice')}`;
   const alice = testEnv.authenticatedContext('alice').firestore();
-  await assertSucceeds(alice.doc(path).update({ title: 'Updated', updatedAt: now() }));
   await assertFails(alice.doc(path).update({ title: 'No stamp' }));
+  await assertSucceeds(alice.doc(path).update({ title: 'Updated', updatedAt: now() }));
   await assertFails(alice.doc(path).update({ intention: 'dating', updatedAt: now() }));
   await assertFails(alice.doc(path).update({ authorId: 'bob', updatedAt: now() }));
   await assertFails(alice.doc(path).update({ timestamp: now(), updatedAt: now() }));

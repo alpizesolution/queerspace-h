@@ -187,3 +187,8 @@ are in the cloud; the picks are cleared when signing out or switching).
 
 Affects who can reach a member, so it should follow the account but does not yet: the matching filters (age range, location and gender
 expression switches, locations after the first). On a new device they are off until set again.
+
+**For a future release (matching filters):** the age range is also stored server-side (`matchPrefs`), but a device that has none sends empty
+values when a match is started, and `api/match.js` then deletes the stored range. So matching from a new or cleared device silently removes
+the member's age limit there too. The fix is to load the stored filters onto a new device before matching, and to treat "not set on this
+device" differently from "turned off by the member".

@@ -62,7 +62,7 @@ test('Signals API emulator lifecycle: create, idempotent retry, accept, block, a
     }, `signals-integration-${label}-${Date.now()}-${Math.random()}`);
     clientApps.push(app);
     const auth = getAuth(app);
-    connectAuthEmulator(auth, 'http://127.0.0.1:9099', { disableWarnings: true });
+    connectAuthEmulator(auth, `http://${process.env.FIREBASE_AUTH_EMULATOR_HOST || '127.0.0.1:9099'}`, { disableWarnings: true });
     return (await signInAnonymously(auth)).user;
   }
 

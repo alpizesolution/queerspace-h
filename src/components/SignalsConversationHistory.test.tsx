@@ -2,13 +2,15 @@ import '../../test/dom-setup.ts';
 import test, { mock, afterEach, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, configure, fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 /**
  * Long conversations in the real component, with only the network replaced by a small fake of the server's paging: the newest page
  * opens first, older pages are brought in on request (button or scrolling to the top) without duplicates or reordering, and a
  * conversation the server will not show says so instead of looking empty.
  */
+// Finding one of 150 messages by role is slow in jsdom: a busy machine can pass the 1s default before the page is searched.
+configure({ asyncUtilTimeout: 5000 });
 mock.module('../lib/firebase.ts', { namedExports: { auth: { currentUser: { uid: 'alice', getIdToken: async () => 'token' } }, db: null } });
 let chimes = 0;
 const posts: Array<Record<string, unknown>> = [];
@@ -70,7 +72,7 @@ test('"Load earlier messages" adds the next older page above, with no duplicates
   fireEvent.click(screen.getByTestId('load-earlier'));
   await waitFor(() => assert.equal(shown().length, 100));
   assert.deepEqual(shown(), Array.from({ length: 100 }, (_, i) => 50 + i));
-  assert.match(urls.at(-1)!, /before=100/);
+  assert.ok(urls.some((u) => /before=100/.test(u)), 'asked for the page before the oldest shown'); // not urls.at(-1): the 4s poll may follow
   fireEvent.click(screen.getByTestId('load-earlier'));
   await waitFor(() => assert.equal(shown().length, 150));
   assert.deepEqual(shown(), Array.from({ length: 150 }, (_, i) => i));

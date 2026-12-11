@@ -127,6 +127,7 @@ export interface AccountDeps {
   /** Where the "ask the server to settle this username" reminder is kept across a closed app. */
   storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null;
   linkTimeoutMs?: number;
+  reloadTimeoutMs?: number;
   /** Pauses and resumes the database connection that carries the app's live listeners (see listenersOf). */
   listeners?: { hold: () => Promise<void>; release: () => Promise<void> };
 }
@@ -249,7 +250,8 @@ async function linkAndSettle(auth: Auth, user: User, key: string, password: stri
     }
     // Unknown outcome (timeout, connection): ask Firebase what the account really holds.
     try {
-      await user.reload();
+      // Bounded: live updates are paused until this returns.
+      await withTimeout(user.reload(), deps.reloadTimeoutMs ?? 15_000);
       if (memberAccountStatus(auth.currentUser).username === key) return succeeded();
       await settle();
       return { ok: false, reason: 'unavailable' };

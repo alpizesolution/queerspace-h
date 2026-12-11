@@ -83,7 +83,8 @@ test('the sender: a guess that arrives shows the result on the same card (no sec
   fireEvent.click(screen.getByRole('button', { name: 'Refresh messages' }));
   await screen.findByText('Luna guessed Statement 3.');
   assert.equal(screen.getAllByTestId('two-truths-card').length, 1);
-  assert.deepEqual(chimes.filter((c) => c === 'received'), ['received']);
+  // The chime plays from an effect, which can run just after the text is on screen.
+  await waitFor(() => assert.deepEqual(chimes.filter((c) => c === 'received'), ['received']));
   await waitFor(() => assert.equal(marks().length, 1));
   assert.equal(marks()[0].body?.throughMessageId, 'g1', 'marked through the newest message even though Luna never wrote');
 });
